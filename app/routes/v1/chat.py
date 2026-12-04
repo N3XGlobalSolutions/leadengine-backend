@@ -1,5 +1,6 @@
 """Chat and conversation routes - State Machine Architecture."""
 
+import re
 import uuid
 from typing import List, Optional, Dict
 
@@ -21,7 +22,11 @@ from app.services.ai.llm_service import llm_service
 from app.services.chat import s3_international_state_machine
 from app.services.chat.state_machine import state_machine
 from app.services.chat.s2_state_machine import s2_state_machine
-from app.services.chat.s3_state_machine import s3_state_machine
+from app.services.chat.s3_state_machine import (
+    LAST_TRANSITION_KEY,
+    extract_indian_phone,
+    s3_state_machine,
+)
 from app.services.chat.s3_international_state_machine import (
     s3_international_state_machine,
 )
@@ -76,6 +81,48 @@ def _attach_chat_products(
         return response
 
 
+# Before the visitor's contact details are in (S3 asks for name + phone first)
+_CONTACT_STATES = {ConversationState.GREETING.value, ConversationState.AWAITING_CONTACT.value}
+
+
+def _attach_products_after_contact(
+    response: ChatResponse, config, previous_state: Optional[str], action: Optional[str], data: Optional[dict]
+) -> ChatResponse:
+    """S3 only: show every chat product card right after the visitor shares their contact details.
+
+    On the turn the S3 flow leaves contact collection (greeting/contact) for the qualification
+    questions with a phone on file, the reply (the first question) carries the cards and the
+    products intro, composed like a product-intent reply (conversational transition first).
+    Not when the chat ends on this turn (no questions: the reply is the summary and the cards
+    would be dead), not twice when the message itself asked for products, and only once per
+    conversation — a later phone change never re-shows them.
+    Failure-safe: on any error the response is returned unchanged.
+    """
+    try:
+        plan = getattr(getattr(config, "plan", None), "value", getattr(config, "plan", None))
+        if plan != "S3" or response.products:
+            return response
+        if previous_state not in _CONTACT_STATES:
+            return response
+        if action != "ask_question" or response.current_state != "s3_qualifying":
+            return response
+        if not (data or {}).get("phone"):
+            return response
+        response = attach_chat_products(
+            response,
+            getattr(config, "chat_products", None),
+            "",
+            getattr(config, "language", None),
+            force=True,
+        )
+        if response.products:
+            logger.info(f"Chat products shown after contact capture for conversation {response.conversation_id}")
+        return response
+    except Exception as e:
+        logger.warning(f"Chat products after contact skipped: {e}")
+        return response
+
+
 # States where the bot is waiting for an answer; a product request there is not an answer.
 # S3's qualifying state ("s3_qualifying") is deliberately NOT here: its answers often contain
 # product words ("Custom builds", "Ready-built models", "suggest one"), and intercepting them
@@ -86,10 +133,20 @@ _QUALIFYING_STATES = {"qualifying", "s3_qualifying"}
 _PRODUCT_CLICK_DONE_STATES = {ConversationState.COMPLETED.value, ConversationState.ENDED.value}
 
 
+def _strip_leading(text: str, prefix: str) -> Optional[str]:
+    """`text` without `prefix` at its start (runs of whitespace may differ), or None if it doesn't start with it."""
+    words = prefix.split() if isinstance(prefix, str) else []
+    if not words:
+        return None
+    match = re.match(r"\s+".join(re.escape(word) for word in words), text)
+    return text[match.end():].strip() if match else None
+
+
 def _pending_prompt(conversation, config) -> str:
     """The question the bot is waiting on: the latest assistant message (the user's message is
     already saved), minus the products intro / product acknowledgement that earlier product
-    interruptions put in front of it, so those don't stack up."""
+    interruptions put in front of it, so those don't stack up, and minus the S3 conversational
+    transition it starts with (_remember_transition): the chat client hid it the first time."""
     history = conversation_service.get_context_history(
         conversation.conversation_id, max_messages=6, truncate_length=2000
     )
@@ -101,14 +158,27 @@ def _pending_prompt(conversation, config) -> str:
         get_product_selected_message(language, card.title)
         for card in build_product_cards(getattr(config, "chat_products", None))
     ]
+    prefixes.append((conversation.extracted_lead_data or {}).get(LAST_TRANSITION_KEY))
     stripped = True
     while stripped and pending:
         stripped = False
         for prefix in prefixes:
-            if prefix and pending.startswith(prefix):
-                pending = pending[len(prefix):].strip()
+            rest = _strip_leading(pending, prefix)
+            if rest is not None:
+                pending = rest
                 stripped = True
     return pending
+
+
+def _remember_transition(data: dict, answer: Optional[str], transition: Optional[str]) -> None:
+    """S3: note in the conversation's data (in place) the conversational transition this reply starts
+    with, or clear it. The transition stays in the saved message (the S3 LLM reads the transcript);
+    _pending_prompt leaves it out when the question is repeated after a product tap."""
+    transition = (transition or "").strip()
+    if transition and (answer or "").startswith(transition):
+        data[LAST_TRANSITION_KEY] = transition
+    else:
+        data.pop(LAST_TRANSITION_KEY, None)
 
 
 def _pending_quick_replies(conversation, config) -> List[str]:
@@ -125,7 +195,8 @@ def _product_request_reply(conversation, config, query: str, total_steps: int) -
 
     Reply with the product cards and repeat the pending question, WITHOUT running the state
     machine — otherwise the request ("show me products") would be recorded as the answer
-    (e.g. as the budget). Returns None to fall through to the normal flow. Failure-safe.
+    (e.g. as the budget). Returns None to fall through to the normal flow, also when the
+    request comes with the visitor's phone during contact collection. Failure-safe.
     """
     try:
         plan = getattr(getattr(config, "plan", None), "value", getattr(config, "plan", None))
@@ -135,6 +206,11 @@ def _product_request_reply(conversation, config, query: str, total_steps: int) -
         if conversation.current_state not in _PRODUCT_INTERRUPT_STATES:
             return None
         if not has_product_intent(query, products):
+            return None
+        # "Ravi, 9876543210, show me your products": the state machine must take the contact
+        # details (same phone rule as its contact handler); its reply still gets the cards once
+        # (_attach_chat_products; _attach_products_after_contact skips a reply that has them)
+        if conversation.current_state in _CONTACT_STATES and extract_indian_phone(query):
             return None
         cards = build_product_cards(products)
         if not cards:
@@ -791,6 +867,11 @@ async def chat(
         current_data = dict(conversation.extracted_lead_data)
         if state_result.extracted_data:
             current_data.update(state_result.extracted_data)
+            if config.plan == Plan.S3:
+                # Rides on this write: an S3 reply with a transition always carries the visitor's data
+                _remember_transition(
+                    current_data, answer, getattr(state_result, "conversational_transition", None)
+                )
             conversation_service.update_extracted_data(
                 conversation.conversation_id, current_data
             )
@@ -974,7 +1055,12 @@ async def chat(
                 state_result, "conversational_transition", None
             ),
         )
-        return _attach_chat_products(chat_response, config, request.query, state_result.action)
+        chat_response = _attach_chat_products(chat_response, config, request.query, state_result.action)
+        # S3: the product cards also follow the visitor's contact details (`conversation` is the
+        # pre-turn snapshot, so its state is where this message was received)
+        return _attach_products_after_contact(
+            chat_response, config, conversation.current_state, state_result.action, current_data
+        )
 
     except HTTPException:
         raise

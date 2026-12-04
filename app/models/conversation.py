@@ -80,6 +80,7 @@ class ChatProductCard(BaseModel):
     product_id: str
     title: str
     description: str = ""
+    price: str = ""  # Free text (e.g. "From $99"); empty = no price
     image_id: Optional[str] = None  # Served via GET /api/tenants/{tenant_id}/chat-products/images/{image_id}
 
 

@@ -35,6 +35,80 @@ MAX_NAME_ASK_COUNT = 2
 S3_MIN_QUESTIONS = 5  # Minimum questions before allowing completion
 S3_MAX_QUESTIONS = 30  # Maximum questions to prevent endless loops
 
+# Reserved key in Conversation.extracted_lead_data (internal, like _s3_priority), set by the chat
+# route: the conversational transition the last bot reply starts with. Not lead data.
+LAST_TRANSITION_KEY = "_last_transition"
+
+
+def extract_indian_phone(message: str) -> Optional[str]:
+    """S3's phone rule: the first valid Indian mobile number in the message (E.164), or None.
+
+    Used by the contact handler (via _extract_phone) and by the chat route, which must not
+    intercept a product request that also carries the visitor's phone.
+    """
+
+    if not message:
+        return None
+
+    clean_message = message.lower()
+
+    prefixes = [
+        "my phone is",
+        "my number is",
+        "call me at",
+        "reach me at",
+        "phone number is",
+        "contact me at",
+    ]
+
+    for prefix in prefixes:
+        clean_message = clean_message.replace(prefix, "")
+
+    clean_message = clean_message.strip()
+
+    try:
+        matches = phonenumbers.PhoneNumberMatcher(clean_message, "IN")
+
+        for match in matches:
+            phone_number = match.number
+
+            # Validate Indian number
+            if not phonenumbers.is_valid_number(phone_number):
+                continue
+
+            # Ensure region is India
+            region = phonenumbers.region_code_for_number(phone_number)
+
+            if region != "IN":
+                continue
+
+            # Accept MOBILE and FIXED_LINE_OR_MOBILE
+            number_type = phonenumbers.number_type(phone_number)
+
+            allowed_types = [
+                phonenumbers.PhoneNumberType.MOBILE,
+                phonenumbers.PhoneNumberType.FIXED_LINE_OR_MOBILE,
+            ]
+
+            if number_type not in allowed_types:
+                continue
+
+            formatted = phonenumbers.format_number(
+                phone_number,
+                phonenumbers.PhoneNumberFormat.E164
+            )
+
+            logger.info(f"Valid Indian phone extracted: {formatted}")
+
+            return formatted
+
+        logger.warning(f"No valid Indian phone found: {message}")
+
+    except Exception as e:
+        logger.error(f"Phone extraction failed: {e}")
+
+    return None
+
 
 @dataclass
 class S3StateMachineResult:
@@ -1177,7 +1251,7 @@ Response:"""
         try:
             analysis = self.llm_service.analyze_lead_priority(
                 transcript=history or [],
-                extracted_data=extracted_data,
+                extracted_data={k: v for k, v in extracted_data.items() if k != LAST_TRANSITION_KEY},
                 lqc=lqc_data,
                 company_context=tenant_context,
             )
@@ -1271,68 +1345,7 @@ Response:"""
 
 
     def _extract_phone(self, message: str) -> Optional[str]:
-
-        if not message:
-            return None
-
-        clean_message = message.lower()
-
-        prefixes = [
-            "my phone is",
-            "my number is",
-            "call me at",
-            "reach me at",
-            "phone number is",
-            "contact me at",
-        ]
-
-        for prefix in prefixes:
-            clean_message = clean_message.replace(prefix, "")
-
-        clean_message = clean_message.strip()
-
-        try:
-            matches = phonenumbers.PhoneNumberMatcher(clean_message, "IN")
-
-            for match in matches:
-                phone_number = match.number
-
-                # Validate Indian number
-                if not phonenumbers.is_valid_number(phone_number):
-                    continue
-
-                # Ensure region is India
-                region = phonenumbers.region_code_for_number(phone_number)
-
-                if region != "IN":
-                    continue
-
-                # Accept MOBILE and FIXED_LINE_OR_MOBILE
-                number_type = phonenumbers.number_type(phone_number)
-
-                allowed_types = [
-                    phonenumbers.PhoneNumberType.MOBILE,
-                    phonenumbers.PhoneNumberType.FIXED_LINE_OR_MOBILE,
-                ]
-
-                if number_type not in allowed_types:
-                    continue
-
-                formatted = phonenumbers.format_number(
-                    phone_number,
-                    phonenumbers.PhoneNumberFormat.E164
-                )
-
-                logger.info(f"Valid Indian phone extracted: {formatted}")
-
-                return formatted
-
-            logger.warning(f"No valid Indian phone found: {message}")
-
-        except Exception as e:
-            logger.error(f"Phone extraction failed: {e}")
-
-        return None
+        return extract_indian_phone(message)
 
     def _extract_name_before_phone(self, message: str, phone: str) -> Optional[str]:
         """Extract name that appears before a phone number in patterns like 'name, phone' or 'name phone'."""

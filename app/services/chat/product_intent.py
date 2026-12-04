@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from app.models.conversation import ChatProductCard
-from app.models.tenant import CHAT_PRODUCTS_MAX, is_valid_chat_product_image_id
+from app.models.tenant import CHAT_PRODUCT_PRICE_MAX_LENGTH, CHAT_PRODUCTS_MAX, is_valid_chat_product_image_id
 
 # Plain stdlib logger (app.core.logging_config.get_logger is a thin wrapper around it);
 # avoids loading app settings so this module stays importable in unit tests.
@@ -154,6 +154,12 @@ def build_product_cards(products: Optional[Iterable[Any]]) -> List[ChatProductCa
                 raise ValueError("missing title")
 
             description = _product_field(product, "description")
+            price = _product_field(product, "price")
+            price = price.strip() if isinstance(price, str) else price
+            if price is not None and (not isinstance(price, str) or len(price) > CHAT_PRODUCT_PRICE_MAX_LENGTH):
+                # Keep the card, drop the unusable price
+                logger.warning(f"Chat products: ignoring invalid price on product {index}")
+                price = ""
             image_id = _product_field(product, "image_id") or None
             if image_id is not None and not is_valid_chat_product_image_id(image_id):
                 # Keep the card, drop the unusable image reference
@@ -165,6 +171,7 @@ def build_product_cards(products: Optional[Iterable[Any]]) -> List[ChatProductCa
                     product_id=product_id.strip(),
                     title=title.strip(),
                     description=description.strip() if isinstance(description, str) else "",
+                    price=price or "",
                     image_id=image_id,
                 )
             )
@@ -209,15 +216,18 @@ def prefix_answer(answer: Optional[str], intro: str, conversational_transition: 
     return f"{head}\n\n{prefixed}" if head else prefixed
 
 
-def attach_chat_products(response: Any, products: Optional[Iterable[Any]], message: str, language: Optional[str] = None) -> Any:
+def attach_chat_products(
+    response: Any, products: Optional[Iterable[Any]], message: str, language: Optional[str] = None, force: bool = False
+) -> Any:
     """Fill response.products and prefix the answer when the message shows product intent.
 
-    No-op when there are no (valid) products or no product intent. Never raises —
-    on any error the response is returned unchanged.
+    force=True attaches them whatever the message says (e.g. right after the visitor shares
+    their contact details). No-op when there are no (valid) products or, without force, no
+    product intent. Never raises — on any error the response is returned unchanged.
     """
     try:
         products = list(products or [])
-        if not products or not has_product_intent(message, products):
+        if not products or not (force or has_product_intent(message, products)):
             return response
 
         cards = build_product_cards(products)

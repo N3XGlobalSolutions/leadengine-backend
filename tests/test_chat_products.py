@@ -34,6 +34,7 @@ from app.models.conversation import (  # noqa: E402
 )
 from app.models.lead import Lead, LeadStatus  # noqa: E402
 from app.models.tenant import (  # noqa: E402
+    CHAT_PRODUCT_PRICE_MAX_LENGTH,
     CHAT_PRODUCTS_MAX,
     ChatProduct,
     Tenant,
@@ -177,6 +178,7 @@ def test_build_product_cards_keeps_admin_order():
         "product_id": PID_1,
         "title": "First",
         "description": "",
+        "price": "",
         "image_id": None,
     }
 
@@ -195,6 +197,24 @@ def test_build_product_cards_skips_malformed():
     assert cards[0].description == "desc"
     assert cards[0].image_id == IMG_1
     assert cards[1].image_id is None  # invalid image dropped, card kept
+
+
+def test_build_product_cards_copies_price():
+    products = [
+        ChatProduct(product_id=PID_1, title="Villa", price="₹4,500 / night"),
+        {"product_id": PID_2, "title": "Plot", "price": "  From $99  "},
+        {"product_id": PID_3, "title": "Cabin"},  # stored before the price field
+    ]
+    cards = product_intent.build_product_cards(products)
+    assert [c.price for c in cards] == ["₹4,500 / night", "From $99", ""]
+
+
+@pytest.mark.parametrize("price", [99, ["$99"], {"amount": 99}, "p" * 41])
+def test_build_product_cards_invalid_price_keeps_card(price, caplog):
+    with caplog.at_level(logging.WARNING):
+        cards = product_intent.build_product_cards([{"product_id": PID_1, "title": "Villa", "price": price}])
+    assert [(c.product_id, c.title, c.price) for c in cards] == [(PID_1, "Villa", "")]
+    assert "invalid price" in caplog.text
 
 
 def test_build_product_cards_caps_at_ten():
@@ -320,6 +340,27 @@ def test_chat_product_description_length_limits():
         ChatProduct(product_id=PID_1, title="A", description="d" * 301)
 
 
+def test_chat_product_price_default_and_normalized():
+    assert ChatProduct(product_id=PID_1, title="A").price == ""
+    assert ChatProduct(product_id=PID_1, title="A", price=None).price == ""
+    assert ChatProduct(product_id=PID_1, title="A", price="   ").price == ""
+    assert ChatProduct(product_id=PID_1, title="A", price="  ₹4,500 / night  ").price == "₹4,500 / night"
+
+
+def test_chat_product_price_length_limits():
+    assert CHAT_PRODUCT_PRICE_MAX_LENGTH == 40
+    assert ChatProduct(product_id=PID_1, title="A", price="p" * 40).price == "p" * 40
+    assert ChatProduct(product_id=PID_1, title="A", price=" " + "p" * 40 + " ").price == "p" * 40  # stripped first
+    with pytest.raises(ValidationError, match="no more than 40 characters"):
+        ChatProduct(product_id=PID_1, title="A", price="p" * 41)
+
+
+@pytest.mark.parametrize("price", [99, 4.5, ["$99"], {"amount": 99}, True])
+def test_chat_product_invalid_price_type(price):
+    with pytest.raises(ValidationError, match="price must be a string"):
+        ChatProduct(product_id=PID_1, title="A", price=price)
+
+
 @pytest.mark.parametrize("product_id", ["", "abc", "g" * 32, "a" * 31, "a" * 33, "a" * 8 + "-" + "a" * 23, None])
 def test_chat_product_invalid_product_id(product_id):
     with pytest.raises(ValidationError):
@@ -392,9 +433,22 @@ def test_tenant_config_chat_products_round_trip():
     config = TenantConfig(chat_products=[{"product_id": PID_1, "title": " A ", "image_id": IMG_1}])
     dumped = config.model_dump(mode="json")
     assert dumped["chat_products"] == [
-        {"product_id": PID_1, "title": "A", "description": "", "image_id": IMG_1}
+        {"product_id": PID_1, "title": "A", "description": "", "price": "", "image_id": IMG_1}
     ]
     assert TenantConfig(**dumped).chat_products == config.chat_products
+
+
+def test_tenant_config_chat_products_price_round_trip():
+    config = TenantConfig(chat_products=[{"product_id": PID_1, "title": "A", "price": " From $99 "}])
+    dumped = config.model_dump(mode="json")
+    assert dumped["chat_products"][0]["price"] == "From $99"
+    assert TenantConfig(**dumped).chat_products == config.chat_products
+
+
+def test_tenant_config_chat_products_without_price_load():
+    # Products stored before the price field have no price key
+    config = TenantConfig(chat_products=[{"product_id": PID_1, "title": "A", "description": "d", "image_id": IMG_1}])
+    assert config.chat_products[0].price == ""
 
 
 def test_tenant_update_only_carries_chat_products_when_sent():
@@ -477,6 +531,14 @@ def test_existing_tenant_without_chat_products_loads(tenant_service):
     assert tenant.config.chat_products == []
 
 
+def test_existing_tenant_chat_products_without_price_load(tenant_service):
+    # The stored product predates the price field (no price key in DynamoDB)
+    service, store = tenant_service
+    assert "price" not in store[("TENANT#t1", "PROFILE")]["config"]["chat_products"][0]
+    tenant = service.get_tenant("t1")
+    assert [(p.title, p.price) for p in tenant.config.chat_products] == [("Solar Max", "")]
+
+
 def test_update_without_chat_products_keeps_them(tenant_service):
     service, store = tenant_service
     tenant = service.update_tenant("t1", TenantUpdate(config={"bot_name": "Renamed"}))
@@ -493,14 +555,16 @@ def test_update_with_chat_products_replaces_them(tenant_service):
             "bot_name": "Helper",
             "chat_products": [
                 {"product_id": PID_2, "title": "  Villa  ", "description": "3BHK"},
-                {"product_id": PID_3, "title": "Plot", "image_id": IMG_1},
+                {"product_id": PID_3, "title": "Plot", "image_id": IMG_1, "price": "On request"},
             ],
         }
     )
     tenant = service.update_tenant("t1", update)
     assert [(p.product_id, p.title) for p in tenant.config.chat_products] == [(PID_2, "Villa"), (PID_3, "Plot")]
+    assert [p.price for p in tenant.config.chat_products] == ["", "On request"]
     stored = store[("TENANT#t1", "PROFILE")]["config"]["chat_products"]
-    assert stored[0] == {"product_id": PID_2, "title": "Villa", "description": "3BHK"}  # None image_id stripped
+    assert stored[0] == {"product_id": PID_2, "title": "Villa", "description": "3BHK", "price": ""}  # None image_id stripped
+    assert stored[1]["price"] == "On request"
 
 
 def test_update_with_empty_chat_products_clears_them(tenant_service):
@@ -771,6 +835,15 @@ def _stub_module(monkeypatch, name, **attrs):
     return module
 
 
+def _load_s3_machine_module(monkeypatch):
+    """The real S3 state machine module (stub app.core.logging_config and the LLM service first)."""
+    monkeypatch.setitem(
+        sys.modules, "app.services.chat.text_cleaners",
+        _load_module("_test_chat_products_text_cleaners", "app/services/chat/text_cleaners.py"),
+    )
+    return _load_module("_test_chat_products_s3_machine", "app/services/chat/s3_state_machine.py")
+
+
 class _FakeConversations:
     """In-memory stand-in for the DynamoDB conversation service."""
 
@@ -894,8 +967,13 @@ def chat_route(monkeypatch):
     _stub_module(monkeypatch, "app.services.ai.llm_service", llm_service=MagicMock(name="llm_service"))
     _stub_module(monkeypatch, "app.services.chat",
                  s3_international_state_machine=machines["s3_international_state_machine"])
+    # The real S3 phone rule and reserved key; the S3 machine itself is a mock
+    s3_module = _load_s3_machine_module(monkeypatch)
     for name, machine in machines.items():
         _stub_module(monkeypatch, f"app.services.chat.{name}", **{name: machine})
+    s3_stub = sys.modules["app.services.chat.s3_state_machine"]
+    s3_stub.extract_indian_phone = s3_module.extract_indian_phone
+    s3_stub.LAST_TRANSITION_KEY = s3_module.LAST_TRANSITION_KEY
     monkeypatch.setitem(sys.modules, "app.services.chat.product_intent", product_intent)
     _stub_module(monkeypatch, "app.services.lead.lqc_evaluator", lqc_evaluator=lqc_evaluator)
     _stub_module(monkeypatch, "app.services.crm.bitrix_service", push_lead_to_bitrix=push_lead_to_bitrix)
@@ -1126,6 +1204,7 @@ def test_lead_created_with_selected_product(chat_route):
         "_selected_product": _picked(PID_2, "Villa Deluxe"),
         "_products_of_interest": [{"product_id": PID_1, "title": "Solar Max 5kW"},
                                   {"product_id": PID_2, "title": "Villa Deluxe"}],
+        "_last_transition": "No worries, let's move on.",
     }
     chat_route.start(state="s3_qualifying", step=1, data=picked, bot_message="When do you plan to buy?")
     summary = {**CONTACT, "q1": {"label": "Budget", "answer": "80k", "order": 1},
@@ -1221,6 +1300,292 @@ def test_chat_request_selected_product_id_is_optional():
 
 
 # ---------------------------------------------------------------------------
+# S3: the product cards follow the visitor's contact details
+# ---------------------------------------------------------------------------
+
+INTRO = "Here's what we offer — tap one to know more."
+CONTACT_TRANSITION = "Perfect! Let's learn more about what you're looking for. "
+FIRST_QUESTION = "What's your budget?"
+
+
+def _first_question(**overrides):
+    """S3 result of the turn that takes the contact details and asks the first qualification question."""
+    result = dict(next_state="s3_qualifying", action="ask_question", step_index=0, question_to_ask=FIRST_QUESTION,
+                  conversational_transition=CONTACT_TRANSITION, quick_replies=["Under 50k", "50k+"],
+                  extracted_data=dict(CONTACT))
+    result.update(overrides)
+    return _s3_result(**result)
+
+
+def _shown(response):
+    """The answer as the chat client displays it: it strips the conversational transition by prefix."""
+    answer = response.answer.strip()
+    transition = response.conversational_transition
+    if transition and answer.startswith(transition):
+        answer = answer[len(transition):].strip()
+    return answer
+
+
+@pytest.fixture
+def contact_turn(chat_route, monkeypatch):
+    # The first question is asked as-is (no LLM rephrasing)
+    monkeypatch.setattr(chat_route.module, "_generate_question_response", lambda question, **_: question)
+    return chat_route
+
+
+def test_products_follow_contact_form_submission(contact_turn):
+    products = [{"product_id": pid, "title": title}
+                for pid, title in ((PID_1, "Solar Max 5kW"), (PID_2, "Villa Deluxe"), (PID_3, "Eco Home"))]
+    tenant = contact_turn.set_tenant(chat_products=products)
+    contact_turn.start(state="contact", step=0, data={}, bot_message=CONTACT_ASK)
+    contact_turn.s3.process_message.return_value = _first_question()
+
+    response = contact_turn.send("Ravi, 9876543210")
+
+    contact_turn.s3.process_message.assert_called_once()
+    assert response.products == product_intent.build_product_cards(tenant.config.chat_products)
+    assert [c.product_id for c in response.products] == [PID_1, PID_2, PID_3]
+    # Composed like a product-intent reply: the transition stays first so the client can strip it
+    assert response.answer == f"{CONTACT_TRANSITION}\n\n{INTRO}\n\n{FIRST_QUESTION}"
+    assert _shown(response) == f"{INTRO}\n\n{FIRST_QUESTION}"
+    assert (response.current_state, response.quick_replies) == ("s3_qualifying", ["Under 50k", "50k+"])
+    assert contact_turn.conversations.data()["phone"] == "9876543210"
+
+
+def test_products_follow_contact_typed_in_greeting(contact_turn):
+    contact_turn.start(state="greeting", step=0, data={}, bot_message=None)
+    contact_turn.s3.process_message.return_value = _first_question(conversational_transition="Thanks, Ravi! ")
+
+    response = contact_turn.send("Hi, I'm Ravi, 9876543210")
+
+    assert [c.product_id for c in response.products] == [PID_1, PID_2]
+    assert response.answer == f"Thanks, Ravi! \n\n{INTRO}\n\n{FIRST_QUESTION}"
+    assert _shown(response) == f"{INTRO}\n\n{FIRST_QUESTION}"
+
+
+def test_products_follow_name_given_after_phone(contact_turn):
+    # Phone first: S3 stays in "contact" to ask the name; the cards come with the first question
+    contact_turn.start(state="greeting", step=0, data={}, bot_message=None)
+    contact_turn.s3.process_message.side_effect = [
+        _s3_result(next_state="contact", action="ask_name", question_to_ask="Got it! And your name?",
+                   extracted_data={"phone": "9876543210"}, increment_name_ask=True),
+        _first_question(),
+    ]
+
+    asked_name = contact_turn.send("9876543210")
+    first_question = contact_turn.send("Ravi")
+
+    assert (asked_name.answer, asked_name.products) == ("Got it! And your name?", [])
+    assert [c.product_id for c in first_question.products] == [PID_1, PID_2]
+    assert _shown(first_question) == f"{INTRO}\n\n{FIRST_QUESTION}"
+
+
+@pytest.mark.parametrize("state, result", [
+    # Phone changed once the chat is over
+    ("completed", dict(next_state="completed", action="show_summary", summary_data=dict(CONTACT, phone="9123456789"))),
+    # Mid-qualification
+    ("s3_qualifying", dict(action="ask_question", step_index=1, question_to_ask="When do you plan to buy?")),
+    # Back from the soft-disqualify prompt
+    ("s3_soft_dq", dict(action="ask_question", step_index=1, question_to_ask="When do you plan to buy?",
+                        conversational_transition="Great, let's continue then! ")),
+])
+def test_products_not_reshown_once_contact_is_on_file(contact_turn, state, result):
+    contact_turn.start(state=state, step=0)  # name + phone already on file
+    contact_turn.s3.process_message.return_value = _s3_result(
+        **result, extracted_data={**CONTACT, "phone": "9123456789"})
+
+    response = contact_turn.send("my new number is 9123456789")
+
+    contact_turn.s3.process_message.assert_called_once()
+    assert response.products == []
+    assert INTRO not in response.answer
+
+
+def test_no_products_when_contact_completes_the_chat(contact_turn):
+    # No qualification questions: the contact reply is the summary and the chat is over
+    contact_turn.set_tenant(qualification_questions=[])
+    contact_turn.start(state="contact", step=0, data={}, bot_message=CONTACT_ASK)
+    contact_turn.s3.process_message.return_value = _s3_result(
+        next_state="completed", action="show_summary", summary_data=dict(CONTACT), show_actions=True,
+        extracted_data=dict(CONTACT))
+
+    response = contact_turn.send("Ravi, 9876543210")
+
+    assert response.products == []
+    assert INTRO not in response.answer
+    assert response.show_actions is True and "lead_captured" in response.suggested_actions
+
+
+@pytest.mark.parametrize("plan, chat_products", [
+    ("S3", []),
+    ("S1", None),
+    ("S2", None),
+    ("S3_INTERNATIONAL", None),
+])
+def test_no_products_after_contact_without_products_or_outside_s3(contact_turn, plan, chat_products):
+    tenant = {"plan": plan} if chat_products is None else {"plan": plan, "chat_products": chat_products}
+    contact_turn.set_tenant(**tenant)
+    contact_turn.start(state="contact", step=0, data={}, bot_message=CONTACT_ASK)
+    machine = {"S1": "state_machine", "S2": "s2_state_machine", "S3": "s3_state_machine",
+               "S3_INTERNATIONAL": "s3_international_state_machine"}[plan]
+    getattr(contact_turn.module, machine).process_message.return_value = _first_question()
+
+    response = contact_turn.send("Ravi, 9876543210")
+
+    assert response.products == []
+    assert response.answer == f"{CONTACT_TRANSITION} {FIRST_QUESTION}"
+
+
+def test_click_after_products_follow_contact(contact_turn):
+    contact_turn.start(state="contact", step=0, data={}, bot_message=CONTACT_ASK)
+    contact_turn.s3.process_message.return_value = _first_question()
+
+    shown = contact_turn.send("Ravi, 9876543210")
+    clicked = contact_turn.send("I'm interested in Villa Deluxe", selected_product_id=PID_2)
+
+    contact_turn.s3.process_message.assert_called_once()  # the tap is not taken as the budget
+    assert [c.product_id for c in shown.products] == [PID_1, PID_2]
+    # The intro is shown, not saved: the transcript keeps the question as asked (transition included)
+    saved = [m["content"] for m in contact_turn.conversations.messages if m["role"] == "assistant"]
+    assert saved == [CONTACT_ASK, f"{CONTACT_TRANSITION} {FIRST_QUESTION}", clicked.answer]
+    # ... so the click repeats the pending question without the intro stacked in front of it,
+    # nor the transition the client hid the first time
+    assert clicked.answer == f"Great choice — Villa Deluxe!\n\n{FIRST_QUESTION}"
+    assert INTRO not in clicked.answer
+    assert (clicked.products, clicked.quick_replies) == ([], ["Under 50k", "50k+"])
+    assert contact_turn.conversations.data()["_selected_product"]["product_id"] == PID_2
+
+
+@pytest.mark.parametrize("transition", [
+    "No worries, let's move on. ",
+    "Great, let's continue then! ",
+    "उत्तम! आइए आप जो खोज रहे हैं उसके बारे में और जानें।. ",
+])
+def test_click_repeats_question_without_its_transition(contact_turn, transition):
+    contact_turn.start(state="s3_qualifying", step=0)
+    contact_turn.s3.process_message.return_value = _s3_result(
+        action="ask_question", step_index=1, question_to_ask="When do you plan to buy?",
+        conversational_transition=transition, extracted_data={**CONTACT, "Q1": "Not provided"})
+
+    contact_turn.send("hmm")
+    clicked = contact_turn.send("I'm interested in Villa Deluxe", selected_product_id=PID_2)
+    clicked_again = contact_turn.send("I'm interested in Solar Max 5kW", selected_product_id=PID_1)
+
+    contact_turn.s3.process_message.assert_called_once()
+    assert clicked.answer == "Great choice — Villa Deluxe!\n\nWhen do you plan to buy?"
+    assert clicked_again.answer == "Great choice — Solar Max 5kW!\n\nWhen do you plan to buy?"
+    # The transcript keeps the question as asked (the S3 LLM reads it)
+    saved = [m["content"] for m in contact_turn.conversations.messages if m["role"] == "assistant"]
+    assert saved[1] == f"{transition} When do you plan to buy?"
+
+
+def test_transition_note_follows_the_latest_reply(contact_turn):
+    def reply(**result):
+        # Like the real machine: the conversation's data comes back, reserved keys included
+        return lambda conversation, user_message, tenant_config, history: _s3_result(
+            **result, extracted_data={**conversation.extracted_lead_data, "Q1": "Not provided"})
+
+    contact_turn.start(state="s3_qualifying", step=0)
+    contact_turn.s3.process_message.side_effect = reply(
+        action="ask_question", step_index=0, question_to_ask=FIRST_QUESTION,
+        conversational_transition="No worries, let's move on. ")
+    contact_turn.send("hmm")
+    assert contact_turn.conversations.data()["_last_transition"] == "No worries, let's move on."
+
+    # A reply without a transition (here the LLM merged one into the question) clears the note,
+    # so the click repeats that reply whole
+    merged = f"No worries, let's move on. {FIRST_QUESTION}"
+    contact_turn.s3.process_message.side_effect = reply(action="adaptive_ask", step_index=0, question_to_ask=merged)
+    contact_turn.send("hmm")
+    clicked = contact_turn.send("I'm interested in Villa Deluxe", selected_product_id=PID_2)
+
+    assert "_last_transition" not in contact_turn.conversations.data()
+    assert clicked.answer == f"Great choice — Villa Deluxe!\n\n{merged}"
+
+
+def test_product_request_with_contact_gets_cards_once(contact_turn):
+    contact_turn.start(state="greeting", step=0, data={}, bot_message=None)
+    contact_turn.s3.process_message.return_value = _first_question()
+
+    response = contact_turn.send("I'm Ravi, 9876543210 - show me your products")
+
+    contact_turn.s3.process_message.assert_called_once()
+    assert [c.product_id for c in response.products] == [PID_1, PID_2]
+    assert response.answer == f"{CONTACT_TRANSITION}\n\n{INTRO}\n\n{FIRST_QUESTION}"
+    assert response.answer.count(INTRO) == 1
+
+
+def test_product_request_with_phone_in_contact_saves_contact(contact_turn):
+    # Not intercepted as a product request mid-contact: that dropped the name and phone
+    contact_turn.start(state="contact", step=0, data={}, bot_message=CONTACT_ASK)
+    contact_turn.s3.process_message.return_value = _first_question()
+
+    response = contact_turn.send("Ravi, 9876543210, show me your products")
+
+    contact_turn.s3.process_message.assert_called_once()
+    data = contact_turn.conversations.data()
+    assert (data["name"], data["phone"]) == ("Ravi", "9876543210")
+    assert contact_turn.conversations.conversations["conv-1"].current_state == "s3_qualifying"
+    # Cards once, intro once, then the first question
+    assert [c.product_id for c in response.products] == [PID_1, PID_2]
+    assert response.answer == f"{CONTACT_TRANSITION}\n\n{INTRO}\n\n{FIRST_QUESTION}"
+    assert response.answer.count(INTRO) == 1
+    assert _shown(response) == f"{INTRO}\n\n{FIRST_QUESTION}"
+    assert (response.current_state, response.quick_replies) == ("s3_qualifying", ["Under 50k", "50k+"])
+
+
+@pytest.mark.parametrize("message", [
+    "show me your products",
+    "Ravi here, show me your products",
+    "my number is 12345, show me your products",  # not a phone under S3's rule
+])
+def test_product_request_without_phone_in_contact_reasks_for_contact(contact_turn, message):
+    contact_turn.start(state="contact", step=0, data={}, bot_message=CONTACT_ASK)
+
+    response = contact_turn.send(message)
+
+    contact_turn.s3.process_message.assert_not_called()
+    assert [c.product_id for c in response.products] == [PID_1, PID_2]
+    assert response.answer == f"{INTRO}\n\n{CONTACT_ASK}"
+    assert response.current_state == "contact"
+    assert contact_turn.conversations.extracted_updates == []
+
+
+def test_products_after_contact_guards(chat_route, monkeypatch):
+    config = chat_route.set_tenant().config
+    attach = chat_route.module._attach_products_after_contact
+
+    def reply(state="s3_qualifying"):
+        return ChatResponse(answer=FIRST_QUESTION, conversation_id="conv-1", message_id="m", current_state=state)
+
+    assert len(attach(reply(), config, "contact", "ask_question", CONTACT).products) == 2
+    assert len(attach(reply(), config, "greeting", "ask_question", CONTACT).products) == 2
+    assert attach(reply(), config, "s3_qualifying", "ask_question", CONTACT).products == []  # contact already in
+    assert attach(reply(), config, "contact", "answer_and_ask", CONTACT).products == []  # not the first question
+    assert attach(reply("completed"), config, "contact", "ask_question", CONTACT).products == []
+    assert attach(reply("contact"), config, "contact", "ask_question", CONTACT).products == []
+    assert attach(reply(), config, "contact", "ask_question", {"name": "Ravi"}).products == []  # no phone
+    assert attach(reply(), config, "contact", "ask_question", None).products == []
+
+    # Failure-safe: the reply goes out unchanged
+    def explode(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(chat_route.module, "attach_chat_products", explode)
+    unchanged = attach(reply(), config, "contact", "ask_question", CONTACT)
+    assert (unchanged.answer, unchanged.products) == (FIRST_QUESTION, [])
+
+
+def test_attach_chat_products_force_skips_intent_check():
+    forced = product_intent.attach_chat_products(_response("Q?"), _products("A", "B"), "Ravi, 9876543210", "en",
+                                                 force=True)
+    assert [c.title for c in forced.products] == ["A", "B"]
+    assert forced.answer == f"{INTRO}\n\nQ?"
+    assert product_intent.attach_chat_products(_response("Q?"), [], "x", "en", force=True).products == []
+    assert product_intent.attach_chat_products(_response("Q?"), _products("A"), "Ravi, 9876543210", "en").products == []
+
+
+# ---------------------------------------------------------------------------
 # Real S3 state machine: the reserved product keys survive its handlers and stay out of
 # question answers and the summary (LLM replaced with a mock)
 # ---------------------------------------------------------------------------
@@ -1235,12 +1600,7 @@ def s3_machine(monkeypatch):
     }
     _stub_module(monkeypatch, "app.core.logging_config", get_logger=logging.getLogger)
     _stub_module(monkeypatch, "app.services.ai.llm_service", llm_service=llm)
-    monkeypatch.setitem(
-        sys.modules, "app.services.chat.text_cleaners",
-        _load_module("_test_chat_products_text_cleaners", "app/services/chat/text_cleaners.py"),
-    )
-    module = _load_module("_test_chat_products_s3_machine", "app/services/chat/s3_state_machine.py")
-    return module.S3ChatStateMachine(), llm
+    return _load_s3_machine_module(monkeypatch).S3ChatStateMachine(), llm
 
 
 def test_s3_handlers_keep_product_keys(s3_machine):
@@ -1271,3 +1631,18 @@ def test_s3_handlers_keep_product_keys(s3_machine):
     assert set(closed.summary_data) == {"name", "phone", "q1", "q2"}  # no product keys in the summary
     sent = llm.analyze_lead_priority.call_args.kwargs["extracted_data"]
     assert json.loads(json.dumps(sent))["_selected_product"]["title"] == "Villa Deluxe"  # prompt JSON still works
+
+
+def test_s3_transition_note_stays_out_of_lead_priority_input_and_summary(s3_machine):
+    machine, llm = s3_machine
+    config = TenantConfig(plan="S3", qualification_questions=QUESTIONS)
+    conversation = Conversation(conversation_id="c", tenant_id="t1", current_state="s3_soft_dq", current_step_index=1,
+                                extracted_lead_data={**CONTACT, "Q1": "80k",
+                                                     "_last_transition": "Great, let's continue then!"})
+
+    closed = machine.process_message(conversation, "no thanks", config, history=[])
+
+    assert closed.next_state == "completed"
+    sent = llm.analyze_lead_priority.call_args.kwargs["extracted_data"]
+    assert "_last_transition" not in sent and sent["Q1"] == "80k"
+    assert set(closed.summary_data) == {"name", "phone", "q1", "q2"}
