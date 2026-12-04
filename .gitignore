@@ -220,3 +220,5 @@ lambda_package_dev
 qbot-lambda.zip
 qbot-lambda-dev.zip
 # .agent/
+# Lambda build cache (create_lambda_package.sh)
+.lambda-build/
