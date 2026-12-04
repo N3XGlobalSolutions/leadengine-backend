@@ -145,6 +145,8 @@ async def update_campaign(
 
     try:
         updated = campaign_service.update_campaign(campaign_id, data)
+        # Setting or clearing the message can make the campaign ready (or not ready) to start.
+        updated = campaign_service.sync_ready_status(campaign_id) or updated
         campaign_audit_service.log_action(CampaignAuditCreate(
             campaign_id=campaign_id,
             tenant_id=tenant_id,
@@ -278,10 +280,8 @@ async def upload_leads(
             ContentType="text/csv",
         )
 
-    # Transition to READY if leads were uploaded and template exists
-    campaign = campaign_service.get_campaign(campaign_id)
-    if campaign and campaign.message_template and lead_count > 0 and campaign.status == CampaignStatus.DRAFT:
-        campaign_service.update_campaign_status(campaign_id, CampaignStatus.READY)
+    # DRAFT -> READY once the campaign has leads and a message (template or text)
+    campaign_service.sync_ready_status(campaign_id)
 
     # Audit log
     campaign_audit_service.log_action(CampaignAuditCreate(
@@ -334,10 +334,8 @@ async def add_manual_leads(
     lead_count = outbound_lead_service.count_leads(campaign_id) if added else campaign.total_leads
     if added:
         campaign_service.update_lead_count(campaign_id, lead_count)
-        # Same rule as file uploads: a DRAFT with a message and leads becomes READY.
-        campaign = campaign_service.get_campaign(campaign_id)
-        if campaign and campaign.message_template and lead_count > 0 and campaign.status == CampaignStatus.DRAFT:
-            campaign_service.update_campaign_status(campaign_id, CampaignStatus.READY)
+        # Same rule as file uploads: DRAFT -> READY once it has leads and a message.
+        campaign_service.sync_ready_status(campaign_id)
 
         campaign_audit_service.log_action(CampaignAuditCreate(
             campaign_id=campaign_id,
@@ -460,9 +458,10 @@ async def delete_lead(
     await validate_tenant_access(tenant_id, current_user)
     outbound_lead_service.delete_lead(campaign_id, lead_id)
 
-    # Update lead count
+    # Update lead count; a READY campaign with no leads left goes back to DRAFT
     count = outbound_lead_service.count_leads(campaign_id)
     campaign_service.update_lead_count(campaign_id, count)
+    campaign_service.sync_ready_status(campaign_id)
 
 
 @router.post("/{tenant_id}/campaigns/{campaign_id}/leads/bulk-delete")
@@ -476,9 +475,10 @@ async def bulk_delete_leads(
     await validate_tenant_access(tenant_id, current_user)
     deleted = outbound_lead_service.bulk_delete_leads(campaign_id, lead_ids)
 
-    # Update lead count
+    # Update lead count; a READY campaign with no leads left goes back to DRAFT
     count = outbound_lead_service.count_leads(campaign_id)
     campaign_service.update_lead_count(campaign_id, count)
+    campaign_service.sync_ready_status(campaign_id)
 
     campaign_audit_service.log_action(CampaignAuditCreate(
         campaign_id=campaign_id,
@@ -578,6 +578,10 @@ async def start_campaign(
         raise HTTPException(status_code=400, detail="Campaign has no message template. Set a template first.")
 
     try:
+        # The checks above passed, so a DRAFT campaign is ready: move it through READY first
+        # (campaigns created before the READY rule handled templates can still be in DRAFT).
+        if campaign.status == CampaignStatus.DRAFT:
+            campaign_service.update_campaign_status(campaign_id, CampaignStatus.READY)
         updated = campaign_service.update_campaign_status(campaign_id, CampaignStatus.RUNNING)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))

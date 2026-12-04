@@ -189,6 +189,30 @@ class CampaignService:
         update_item(f"OB_CAMPAIGN#{campaign_id}", "PROFILE", updates)
         return self.get_campaign(campaign_id)
 
+    @staticmethod
+    def has_message(campaign: Campaign) -> bool:
+        """Template campaigns need an approved template; free-text campaigns need message text."""
+        if campaign.message_type == "template":
+            return bool(campaign.template_name)
+        return bool((campaign.message_template or "").strip())
+
+    def is_ready_to_send(self, campaign: Campaign) -> bool:
+        return campaign.total_leads > 0 and self.has_message(campaign)
+
+    def sync_ready_status(self, campaign_id: str) -> Optional[Campaign]:
+        """Keep DRAFT/READY in step with the campaign's content: DRAFT becomes READY once it has
+        leads and a message; READY goes back to DRAFT if the leads or the message are removed.
+        Other statuses are left alone."""
+        campaign = self.get_campaign(campaign_id)
+        if not campaign:
+            return None
+        ready = self.is_ready_to_send(campaign)
+        if campaign.status == CampaignStatus.DRAFT and ready:
+            return self.update_campaign_status(campaign_id, CampaignStatus.READY)
+        if campaign.status == CampaignStatus.READY and not ready:
+            return self.update_campaign_status(campaign_id, CampaignStatus.DRAFT)
+        return campaign
+
     def update_campaign_status(
         self, campaign_id: str, new_status: CampaignStatus
     ) -> Optional[Campaign]:
