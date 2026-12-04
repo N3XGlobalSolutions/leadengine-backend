@@ -79,7 +79,9 @@ MESSAGES = {
            "mapping_transition": {"no_phone": "No problem, let's move on to a few quick questions",
                                   "thanks": "Thank you{name_part}! 😊 Let me ask you a few quick questions",
                                   "suffix": "to understand your needs better."},
-           "chat_products_intro": "Here's what we offer — tap one to know more."},
+           "chat_products_intro": "Here's what we offer — tap one to know more.",
+           "chat_product_selected": "Great choice — {title}!",
+           "chat_product_noted": "I've noted your interest, and our team will share the details with you."},
     "hi": {
         "welcome": "नमस्ते! मैं आपकी सहायता के लिए यहाँ हूँ।",
 
@@ -171,7 +173,9 @@ MESSAGES = {
             "suffix": "आपकी आवश्यकताओं को बेहतर समझने के लिए।"
         },
 
-        "chat_products_intro": "यह रहा जो हम पेश करते हैं — अधिक जानने के लिए किसी एक पर टैप करें।"
+        "chat_products_intro": "यह रहा जो हम पेश करते हैं — अधिक जानने के लिए किसी एक पर टैप करें।",
+        "chat_product_selected": "बढ़िया चुनाव — {title}!",
+        "chat_product_noted": "मैंने आपकी रुचि नोट कर ली है, हमारी टीम आपके साथ इसकी जानकारी साझा करेगी।"
     },
     "ta": {
         "welcome": "வணக்கம்! நான் உங்களுக்கு உதவ இங்கே இருக்கிறேன்.",
@@ -223,7 +227,9 @@ MESSAGES = {
             "thanks": "நன்றி{name_part}! 😊 உங்கள் தேவைகளை சிறப்பாகப் புரிந்துகொள்ள சில விரைவான கேள்விகளைக் கேட்க அனுமதிக்கவும்",
             "suffix": "உங்கள் தேவைகளை சிறப்பாகப் புரிந்துகொள்ள."
         },
-        "chat_products_intro": "நாங்கள் வழங்குபவை இதோ — மேலும் அறிய ஒன்றைத் தட்டவும்."
+        "chat_products_intro": "நாங்கள் வழங்குபவை இதோ — மேலும் அறிய ஒன்றைத் தட்டவும்.",
+        "chat_product_selected": "சிறந்த தேர்வு — {title}!",
+        "chat_product_noted": "உங்கள் ஆர்வத்தைக் குறித்துக்கொண்டேன், எங்கள் குழு இதன் விவரங்களை உங்களுடன் பகிர்ந்துகொள்ளும்."
     }
 }
 

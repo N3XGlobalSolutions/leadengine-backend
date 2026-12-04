@@ -1,5 +1,6 @@
 """Chat and conversation routes - State Machine Architecture."""
 
+import uuid
 from typing import List, Optional, Dict
 
 from fastapi import APIRouter, Depends, Header, HTTPException, status
@@ -29,8 +30,13 @@ from app.services.chat.s3_mapping_state_machine import s3_mapping_state_machine
 from app.services.chat.product_intent import (
     attach_chat_products,
     build_product_cards,
+    get_product_noted_message,
+    get_product_selected_message,
     get_products_intro,
     has_product_intent,
+    product_lead_metadata,
+    record_product_selection,
+    resolve_product_click,
 )
 from app.utils.dependencies import get_current_user, validate_tenant_access
 from app.utils.localization import get_message, get_language_name
@@ -71,7 +77,47 @@ def _attach_chat_products(
 
 
 # States where the bot is waiting for an answer; a product request there is not an answer.
+# S3's qualifying state ("s3_qualifying") is deliberately NOT here: its answers often contain
+# product words ("Custom builds", "Ready-built models", "suggest one"), and intercepting them
+# would repeat the same question forever. Card clicks are handled separately (_product_click_reply).
 _PRODUCT_INTERRUPT_STATES = {"contact", "qualifying"}
+_QUALIFYING_STATES = {"qualifying", "s3_qualifying"}
+# The chat is over: a product click there is only acknowledged
+_PRODUCT_CLICK_DONE_STATES = {ConversationState.COMPLETED.value, ConversationState.ENDED.value}
+
+
+def _pending_prompt(conversation, config) -> str:
+    """The question the bot is waiting on: the latest assistant message (the user's message is
+    already saved), minus the products intro / product acknowledgement that earlier product
+    interruptions put in front of it, so those don't stack up."""
+    history = conversation_service.get_context_history(
+        conversation.conversation_id, max_messages=6, truncate_length=2000
+    )
+    pending = next(
+        (m.get("content") or "" for m in reversed(history) if m.get("role") == "assistant"), ""
+    ).strip()
+    language = getattr(config, "language", None)
+    prefixes = [get_products_intro(language)] + [
+        get_product_selected_message(language, card.title)
+        for card in build_product_cards(getattr(config, "chat_products", None))
+    ]
+    stripped = True
+    while stripped and pending:
+        stripped = False
+        for prefix in prefixes:
+            if prefix and pending.startswith(prefix):
+                pending = pending[len(prefix):].strip()
+                stripped = True
+    return pending
+
+
+def _pending_quick_replies(conversation, config) -> List[str]:
+    """Quick replies of the qualification question the bot is waiting on (none outside qualifying)."""
+    questions = config.qualification_questions or []
+    step = conversation.current_step_index
+    if conversation.current_state in _QUALIFYING_STATES and 0 <= step < len(questions):
+        return [qr.text for qr in (questions[step].quick_replies or [])]
+    return []
 
 
 def _product_request_reply(conversation, config, query: str, total_steps: int) -> Optional[ChatResponse]:
@@ -95,22 +141,11 @@ def _product_request_reply(conversation, config, query: str, total_steps: int) -
             return None
 
         intro = get_products_intro(getattr(config, "language", None))
-        # The pending question = the latest assistant message (the user's message is already saved)
-        history = conversation_service.get_context_history(
-            conversation.conversation_id, max_messages=6, truncate_length=2000
-        )
-        pending = next(
-            (m.get("content") or "" for m in reversed(history) if m.get("role") == "assistant"), ""
-        ).strip()
-        if pending.startswith(intro):  # asked twice in a row: don't stack the intro
-            pending = pending[len(intro):].strip()
+        pending = _pending_prompt(conversation, config)
         answer = f"{intro}\n\n{pending}" if pending else intro
 
-        quick_replies: List[str] = []
-        questions = config.qualification_questions or []
+        quick_replies = _pending_quick_replies(conversation, config)
         step = conversation.current_step_index
-        if conversation.current_state == "qualifying" and 0 <= step < len(questions):
-            quick_replies = [qr.text for qr in (questions[step].quick_replies or [])]
 
         assistant_message = conversation_service.add_message(
             conversation.conversation_id, role="assistant", content=answer
@@ -132,6 +167,114 @@ def _product_request_reply(conversation, config, query: str, total_steps: int) -
     except Exception as e:
         logger.warning(f"Chat products mid-flow reply skipped: {e}")
         return None
+
+
+def _merge_products_into_lead(conversation_id: str, data: dict) -> None:
+    """Merge selected_product / products_of_interest into the existing lead's metadata (other keys kept)."""
+    try:
+        from app.services import lead_service
+
+        lead = lead_service.get_conversation_lead(conversation_id)
+        if not lead:
+            return
+        metadata = dict(lead.metadata or {})
+        metadata.update(product_lead_metadata(data))
+        lead_service.update_lead_details(lead.lead_id, {"metadata": metadata})
+        logger.info(f"Lead {lead.lead_id} updated with the chat product chosen")
+    except Exception as e:
+        logger.warning(f"Chat product not saved on lead for conversation {conversation_id}: {e}")
+
+
+def _fallback_prompt(conversation, config) -> str:
+    """What to ask when there is no earlier bot message to repeat (e.g. the click is the first message)."""
+    questions = config.qualification_questions or []
+    step = conversation.current_step_index
+    if conversation.current_state in _QUALIFYING_STATES and 0 <= step < len(questions):
+        return questions[step].instruction or ""
+    if conversation.current_state in {ConversationState.GREETING.value, ConversationState.AWAITING_CONTACT.value}:
+        return get_message(getattr(config, "language", None) or "en", "ask_contact")
+    return ""
+
+
+def _product_click_reply(conversation, config, request: ChatRequest, total_steps: int) -> Optional[ChatResponse]:
+    """S3 only: the visitor tapped "I'm interested" on a chat product card.
+
+    The tap is not an answer to the pending question, so the state machine does NOT run (it would
+    record "I'm interested in X" as e.g. the budget, or close a soft-disqualified chat on it). The
+    product is remembered on the conversation (_selected_product: last click wins;
+    _products_of_interest: every product clicked) and merged into the lead's metadata if a lead
+    exists. The reply acknowledges the choice and repeats the pending question (contact ask,
+    qualification question with its quick replies, soft-disqualify prompt); once the chat is over
+    it only acknowledges. An unknown product id (e.g. a deleted product) saves nothing and just
+    repeats the pending question. No product cards on this reply. Returns None to fall through to
+    the normal flow (not a product click, not S3). Once the message IS a click it never falls
+    through, even if saving fails: the state machine would record the tap as the pending answer.
+    """
+    try:
+        plan = getattr(getattr(config, "plan", None), "value", getattr(config, "plan", None))
+        if plan != "S3":
+            return None
+        is_click, product = resolve_product_click(
+            getattr(config, "chat_products", None), request.query, request.selected_product_id
+        )
+    except Exception as e:
+        logger.warning(f"Chat product click check skipped: {e}")
+        return None
+    if not is_click:
+        return None
+
+    language = getattr(config, "language", None)
+    state = conversation.current_state
+    ack = ""
+    try:
+        if product is not None:
+            data = record_product_selection(dict(conversation.extracted_lead_data or {}), product)
+            conversation_service.update_extracted_data(conversation.conversation_id, data)
+            conversation.extracted_lead_data = data
+            if conversation.lead_captured:
+                _merge_products_into_lead(conversation.conversation_id, data)
+            ack = get_product_selected_message(language, product.title)
+        else:
+            logger.info(
+                f"Chat product click with unknown product id for conversation {conversation.conversation_id}"
+            )
+
+        quick_replies: List[str] = []
+        if state in _PRODUCT_CLICK_DONE_STATES:
+            answer = f"{ack} {get_product_noted_message(language)}".strip()
+        else:
+            pending = _pending_prompt(conversation, config) or _fallback_prompt(conversation, config)
+            answer = "\n\n".join(part for part in (ack, pending) if part)
+            quick_replies = _pending_quick_replies(conversation, config)
+        answer = answer or get_product_noted_message(language)
+
+        assistant_message = conversation_service.add_message(
+            conversation.conversation_id, role="assistant", content=answer
+        )
+        logger.info(
+            f"Chat product click for conversation {conversation.conversation_id} "
+            f"(state={state}, product={product.product_id if product else None})"
+        )
+        return ChatResponse(
+            answer=answer,
+            conversation_id=conversation.conversation_id,
+            message_id=assistant_message.message_id,
+            current_state=state,
+            current_step_index=conversation.current_step_index,
+            total_steps=total_steps,
+            quick_replies=quick_replies,
+        )
+    except Exception as e:
+        # Still a click: answer without the state machine rather than record the tap as an answer
+        logger.error(f"Chat product click reply failed for conversation {conversation.conversation_id}: {e}")
+        return ChatResponse(
+            answer=ack or get_product_noted_message(language),
+            conversation_id=conversation.conversation_id,
+            message_id=f"unsaved-{uuid.uuid4().hex}",
+            current_state=state,
+            current_step_index=conversation.current_step_index,
+            total_steps=total_steps,
+        )
 
 
 @router.post("", response_model=ChatResponse)
@@ -212,6 +355,13 @@ async def chat(
                 suggested_actions=[],
             )
             return _attach_chat_products(chat_response, config, request.query, "paused")
+
+        # S3 "I'm interested" tap on a product card: remember the product, acknowledge it and
+        # repeat the pending question; the state machine must not take the tap as an answer.
+        # Checked first: a title such as "Product X" would otherwise look like a product request.
+        click_reply = _product_click_reply(conversation, config, request, total_steps)
+        if click_reply is not None:
+            return click_reply
 
         # S3 chat products asked for mid-qualification: show the cards and repeat the
         # pending question instead of letting the state machine record the request as an answer
@@ -663,9 +813,11 @@ async def chat(
                         and state_result.extracted_data["name"]
                     ):
                         updates["name"] = state_result.extracted_data["name"]
-                    # Update metadata with latest summary and S3 output
+                    # Update metadata with latest summary and S3 output — merged, so keys set
+                    # elsewhere (call_requested, selected_product, ...) are kept
                     if state_result.summary_data:
-                        new_metadata = dict(state_result.summary_data)
+                        new_metadata = dict(lead.metadata or {})
+                        new_metadata.update(state_result.summary_data)
                         if (
                             hasattr(state_result, "s3_lead_output")
                             and state_result.s3_lead_output
@@ -765,6 +917,8 @@ async def chat(
                     and state_result.s2_lead_output
                 ):
                     lead_metadata["s2_lead_output"] = state_result.s2_lead_output
+                # Chat product(s) the visitor tapped "I'm interested" on (S3 product cards)
+                lead_metadata.update(product_lead_metadata(current_data))
 
                 # Create lead with determined status
                 lead_create = LeadCreate(

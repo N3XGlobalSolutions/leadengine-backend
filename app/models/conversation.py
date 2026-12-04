@@ -69,6 +69,9 @@ class ChatRequest(BaseModel):
     conversation_id: Optional[str] = None  # Create new if not provided
     user_identifier: Optional[str] = None
     api_key: Optional[str] = None  # For widget authentication
+    # Chat Products: set when the visitor tapped "I'm interested" on a product card
+    # (query is then "I'm interested in <title>"); resolved against the tenant's products
+    selected_product_id: Optional[str] = None
 
 
 class ChatProductCard(BaseModel):

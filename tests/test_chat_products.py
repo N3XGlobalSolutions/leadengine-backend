@@ -6,10 +6,14 @@ __init__ (which wires up DynamoDB/Redis-backed services) never runs; S3, DynamoD
 Redis are replaced with in-memory fakes.
 """
 
+import asyncio
 import copy
 import importlib.util
+import json
+import logging
 import sys
 import types
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -21,10 +25,20 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from app.models.conversation import ChatProductCard, ChatResponse  # noqa: E402
+from app.models.conversation import (  # noqa: E402
+    ChatProductCard,
+    ChatRequest,
+    ChatResponse,
+    Conversation,
+    Message,
+)
+from app.models.lead import Lead, LeadStatus  # noqa: E402
 from app.models.tenant import (  # noqa: E402
+    CHAT_PRODUCTS_MAX,
     ChatProduct,
+    Tenant,
     TenantConfig,
+    TenantStatus,
     TenantUpdate,
     is_valid_chat_product_image_id,
 )
@@ -183,9 +197,11 @@ def test_build_product_cards_skips_malformed():
     assert cards[1].image_id is None  # invalid image dropped, card kept
 
 
-def test_build_product_cards_caps_at_three():
-    products = [{"product_id": f"{i:032x}", "title": f"P{i}"} for i in range(5)]
-    assert len(product_intent.build_product_cards(products)) == 3
+def test_build_product_cards_caps_at_ten():
+    products = [{"product_id": f"{i:032x}", "title": f"P{i}"} for i in range(12)]
+    cards = product_intent.build_product_cards(products)
+    assert len(cards) == 10
+    assert [c.title for c in cards] == [f"P{i}" for i in range(10)]  # first ten, in admin order
 
 
 def test_attach_chat_products_with_intent():
@@ -356,13 +372,15 @@ def test_tenant_config_without_chat_products_loads():
     assert TenantConfig(chat_products=None).chat_products == []
 
 
-def test_tenant_config_chat_products_max_three():
-    three = [{"product_id": pid, "title": f"P{i}"} for i, pid in enumerate([PID_1, PID_2, PID_3])]
-    assert len(TenantConfig(chat_products=three).chat_products) == 3
+def test_tenant_config_chat_products_max_ten():
+    assert CHAT_PRODUCTS_MAX == 10
 
-    four = three + [{"product_id": "d" * 32, "title": "P4"}]
+    ten = [{"product_id": f"{i:032x}", "title": f"P{i}"} for i in range(10)]
+    assert len(TenantConfig(chat_products=ten).chat_products) == 10
+
+    eleven = ten + [{"product_id": f"{10:032x}", "title": "P10"}]
     with pytest.raises(ValidationError):
-        TenantConfig(chat_products=four)
+        TenantConfig(chat_products=eleven)
 
 
 def test_tenant_config_chat_products_unique_ids():
@@ -492,7 +510,7 @@ def test_update_with_empty_chat_products_clears_them(tenant_service):
 
 
 def test_update_with_too_many_chat_products_is_rejected():
-    products = [{"product_id": f"{i:032x}", "title": f"P{i}"} for i in range(4)]
+    products = [{"product_id": f"{i:032x}", "title": f"P{i}"} for i in range(11)]
     with pytest.raises(ValidationError):
         TenantUpdate(config={"chat_products": products})
 
@@ -602,3 +620,654 @@ def test_get_chat_product_image_url_unexpected_errors_raise():
 
     with pytest.raises(RuntimeError):
         product_images.get_chat_product_image_url(MagicMock(bucket_name=""), "tenant-1", IMG_1)
+
+
+# ---------------------------------------------------------------------------
+# "I'm interested" taps: resolving the product, conversation storage, lead metadata
+# ---------------------------------------------------------------------------
+
+
+def _picked(pid, title, selected_at="2026-12-04T10:00:00+00:00"):
+    return {"product_id": pid, "title": title, "selected_at": selected_at}
+
+
+def test_resolve_product_click_by_id_ignores_client_title():
+    products = _products("Solar Max 5kW", "Villa Deluxe")
+    is_click, product = product_intent.resolve_product_click(
+        products, "I'm interested in Solar Max 5kW", f"  {PID_2.upper()} "
+    )
+    assert is_click is True
+    assert (product.product_id, product.title) == (PID_2, "Villa Deluxe")
+
+
+def test_resolve_product_click_unknown_id_is_still_a_click():
+    products = _products("Solar Max 5kW")
+    assert product_intent.resolve_product_click(products, "I'm interested in Solar Max 5kW", PID_3) == (True, None)
+    assert product_intent.resolve_product_click([], "anything", PID_1) == (True, None)
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "I'm interested in Solar Max 5kW",
+        "  i'm INTERESTED in solar max 5KW  ",
+        "I’m interested in Solar Max 5kW",  # curly apostrophe
+        "I'm interested in Solar  Max 5kW",
+    ],
+)
+def test_resolve_product_click_legacy_text(message):
+    products = _products("Solar Max 5kW", "Villa Deluxe")
+    for selected_product_id in (None, "", "   "):
+        is_click, product = product_intent.resolve_product_click(products, message, selected_product_id)
+        assert is_click is True
+        assert product.product_id == PID_1
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "I'm interested in something else",
+        "I'm interested in Solar Max 5kW and Villa Deluxe",
+        "I'm interested in Solar Max 5kW?",
+        "Tell me about Solar Max 5kW",
+        "Im interested in Solar Max 5kW",
+        "Solar Max 5kW",
+        "",
+        None,
+    ],
+)
+def test_resolve_product_click_ordinary_messages(message):
+    products = _products("Solar Max 5kW", "Villa Deluxe")
+    assert product_intent.resolve_product_click(products, message, None) == (False, None)
+
+
+def test_resolve_product_click_never_raises():
+    class Exploding:
+        def __iter__(self):
+            raise RuntimeError("boom")
+
+    assert product_intent.resolve_product_click(Exploding(), "I'm interested in A", None) == (False, None)
+
+
+def test_record_product_selection_last_click_wins_and_dedupes():
+    solar, villa = product_intent.build_product_cards(_products("Solar Max 5kW", "Villa Deluxe"))
+    data = {"name": "Ravi", "Q1": "80k"}
+
+    product_intent.record_product_selection(data, solar)
+    product_intent.record_product_selection(data, villa)
+    result = product_intent.record_product_selection(data, solar, selected_at="2026-12-04T10:00:00+00:00")
+
+    assert result is data
+    assert data["_selected_product"] == _picked(PID_1, "Solar Max 5kW")
+    assert data["_products_of_interest"] == [
+        {"product_id": PID_1, "title": "Solar Max 5kW"},
+        {"product_id": PID_2, "title": "Villa Deluxe"},
+    ]
+    assert data["name"] == "Ravi" and data["Q1"] == "80k"  # other keys untouched
+
+
+def test_record_product_selection_default_timestamp_is_utc_iso():
+    (solar,) = product_intent.build_product_cards(_products("Solar Max 5kW"))
+    data = product_intent.record_product_selection({}, solar)
+    selected_at = datetime.fromisoformat(data["_selected_product"]["selected_at"])
+    assert selected_at.utcoffset() == timedelta(0)
+    assert abs(datetime.now(timezone.utc) - selected_at) < timedelta(minutes=1)
+
+
+def test_product_lead_metadata_shapes():
+    one = {"_selected_product": _picked(PID_1, "Solar Max 5kW"),
+           "_products_of_interest": [{"product_id": PID_1, "title": "Solar Max 5kW"}]}
+    assert product_intent.product_lead_metadata(one) == {
+        "selected_product": {"label": "Chosen product", "answer": "Solar Max 5kW", "order": 0, "product_id": PID_1},
+    }
+
+    two = {"_selected_product": _picked(PID_2, "Villa Deluxe"),
+           "_products_of_interest": [{"product_id": PID_1, "title": "Solar Max 5kW"},
+                                     {"product_id": PID_2, "title": "Villa Deluxe"}]}
+    assert product_intent.product_lead_metadata(two) == {
+        "selected_product": {"label": "Chosen product", "answer": "Villa Deluxe", "order": 0, "product_id": PID_2},
+        "products_of_interest": {"label": "Products of interest", "answer": "Solar Max 5kW, Villa Deluxe", "order": 0},
+    }
+
+
+@pytest.mark.parametrize(
+    "data",
+    [None, {}, {"name": "Ravi"}, {"_selected_product": "junk", "_products_of_interest": "junk"},
+     {"_selected_product": {"product_id": PID_1}, "_products_of_interest": [None, 5]}],
+)
+def test_product_lead_metadata_empty_or_malformed(data):
+    assert product_intent.product_lead_metadata(data) == {}
+
+
+def test_product_selected_and_noted_messages_localized():
+    assert product_intent.get_product_selected_message("en", "Solar Max") == "Great choice — Solar Max!"
+    assert product_intent.get_product_selected_message("hi", "Solar Max") == "बढ़िया चुनाव — Solar Max!"
+    assert product_intent.get_product_selected_message("ta", "Solar Max") == "சிறந்த தேர்வு — Solar Max!"
+    assert product_intent.get_product_selected_message("fr", "Solar Max") == "Great choice — Solar Max!"
+    assert product_intent.get_product_selected_message(None, "{weird} title") == "Great choice — {weird} title!"
+    assert product_intent.get_product_noted_message("en").startswith("I've noted your interest")
+    assert product_intent.get_product_noted_message("hi").startswith("मैंने आपकी रुचि")
+
+
+# ---------------------------------------------------------------------------
+# Chat route (app/routes/v1/chat.py) with in-memory conversations, leads and tenants
+# ---------------------------------------------------------------------------
+
+QUESTIONS = [
+    {"id": "Q1", "label": "Budget", "instruction": "What's your budget?",
+     "quick_replies": [{"id": "1", "text": "Under 50k"}, {"id": "2", "text": "50k+"}]},
+    {"id": "Q2", "label": "Timeline", "instruction": "When do you plan to buy?"},
+]
+SOFT_DQ_PROMPT = "Based on what you shared, this might not be the right time. Would you like us to reconnect later?"
+CONTACT_ASK = "To get started, could you please share your name and phone number?"
+CONTACT = {"name": "Ravi", "phone": "9876543210"}
+
+
+def _stub_module(monkeypatch, name, **attrs):
+    module = types.ModuleType(name)
+    for key, value in attrs.items():
+        setattr(module, key, value)
+    monkeypatch.setitem(sys.modules, name, module)
+    return module
+
+
+class _FakeConversations:
+    """In-memory stand-in for the DynamoDB conversation service."""
+
+    def __init__(self):
+        self.conversations = {}
+        self.messages = []
+        self.extracted_updates = []
+        self.state_updates = []
+
+    def add(self, conversation):
+        self.conversations[conversation.conversation_id] = conversation
+        return conversation
+
+    def get_conversation(self, conversation_id):
+        conversation = self.conversations.get(conversation_id)
+        return conversation.model_copy(deep=True) if conversation else None
+
+    def create_conversation(self, tenant_id, user_identifier=None):
+        conversation = Conversation(conversation_id=f"conv-new-{len(self.conversations)}", tenant_id=tenant_id)
+        return self.add(conversation).model_copy(deep=True)
+
+    def add_message(self, conversation_id, role, content, sources=[]):
+        self.messages.append({"conversation_id": conversation_id, "role": role, "content": content})
+        return Message(message_id=f"msg-{len(self.messages)}", conversation_id=conversation_id, role=role, content=content)
+
+    def get_context_history(self, conversation_id, max_messages=10, truncate_length=500):
+        messages = [m for m in self.messages if m["conversation_id"] == conversation_id][-max_messages:]
+        return [{"role": m["role"], "content": m["content"][:truncate_length]} for m in messages]
+
+    def update_extracted_data(self, conversation_id, data):
+        self.extracted_updates.append(copy.deepcopy(data))
+        self.conversations[conversation_id].extracted_lead_data = copy.deepcopy(data)
+
+    def update_conversation_state(self, conversation_id, current_state, step_index, ignore_count=0, name_ask_count=0):
+        self.state_updates.append(current_state)
+        conversation = self.conversations[conversation_id]
+        conversation.current_state = current_state
+        conversation.current_step_index = step_index
+
+    def mark_lead_captured(self, conversation_id, name="", phone=""):
+        self.conversations[conversation_id].lead_captured = True
+
+    def data(self, conversation_id="conv-1"):
+        return self.conversations[conversation_id].extracted_lead_data
+
+
+class _FakeLeads:
+    """In-memory stand-in for the DynamoDB lead service (update_lead_details replaces fields, like the real one)."""
+
+    def __init__(self):
+        self.leads = {}
+
+    def add(self, conversation_id, metadata, status=LeadStatus.QUALIFIED):
+        lead = Lead(lead_id=f"lead-{len(self.leads) + 1}", tenant_id="t1", conversation_id=conversation_id,
+                    name="Ravi", phone="9876543210", status=status, created_at=datetime.now(timezone.utc),
+                    metadata=copy.deepcopy(metadata))
+        self.leads[lead.lead_id] = lead
+        return lead
+
+    def create_lead(self, lead_create):
+        data = lead_create.model_dump()
+        data["status"] = data["status"] or LeadStatus.NEW
+        lead = Lead(lead_id=f"lead-{len(self.leads) + 1}", created_at=datetime.now(timezone.utc), **copy.deepcopy(data))
+        self.leads[lead.lead_id] = lead
+        return lead
+
+    def get_conversation_lead(self, conversation_id):
+        lead = next((lead for lead in self.leads.values() if lead.conversation_id == conversation_id), None)
+        return lead.model_copy(deep=True) if lead else None
+
+    def update_lead_details(self, lead_id, updates):
+        lead = self.leads[lead_id]
+        for key, value in updates.items():
+            if key in ("name", "phone", "message", "metadata") and value is not None:
+                setattr(lead, key, copy.deepcopy(value))
+        return lead
+
+    def update_lead_status(self, lead_id, status):
+        self.leads[lead_id].status = status
+        return self.leads[lead_id]
+
+    def only(self):
+        assert len(self.leads) == 1
+        return next(iter(self.leads.values()))
+
+
+def _s3_result(**overrides):
+    """Shape of S3StateMachineResult as the chat route reads it."""
+    result = {
+        "next_state": "s3_qualifying", "action": "adaptive_ask", "step_index": 0, "question_to_ask": None,
+        "rag_query": None, "summary_data": None, "quick_replies": [], "show_actions": False,
+        "extracted_data": {}, "increment_name_ask": False, "conversational_transition": None,
+        "s3_lead_output": None,
+    }
+    result.update(overrides)
+    return types.SimpleNamespace(**result)
+
+
+@pytest.fixture
+def chat_route(monkeypatch):
+    """The real chat route module; services, state machines, LLM and CRM replaced with fakes."""
+    conversations = _FakeConversations()
+    leads = _FakeLeads()
+    tenants = {}
+    machines = {
+        name: MagicMock(name=name)
+        for name in ("state_machine", "s2_state_machine", "s3_state_machine", "s3_international_state_machine",
+                     "s3_max_state_machine", "s3_mapping_state_machine")
+    }
+    lqc_evaluator = MagicMock(name="lqc_evaluator", **{"evaluate_criteria.return_value": True})
+    push_lead_to_bitrix = MagicMock(name="push_lead_to_bitrix")
+
+    _stub_module(monkeypatch, "app.core.logging_config", get_logger=logging.getLogger)
+    _stub_module(
+        monkeypatch, "app.services",
+        conversation_service=conversations,
+        tenant_service=types.SimpleNamespace(get_tenant=tenants.get, validate_api_key=lambda key: None),
+        lead_service=leads,
+    )
+    _stub_module(monkeypatch, "app.services.ai.rag_service", rag_service=MagicMock(name="rag_service"))
+    _stub_module(monkeypatch, "app.services.ai.llm_service", llm_service=MagicMock(name="llm_service"))
+    _stub_module(monkeypatch, "app.services.chat",
+                 s3_international_state_machine=machines["s3_international_state_machine"])
+    for name, machine in machines.items():
+        _stub_module(monkeypatch, f"app.services.chat.{name}", **{name: machine})
+    monkeypatch.setitem(sys.modules, "app.services.chat.product_intent", product_intent)
+    _stub_module(monkeypatch, "app.services.lead.lqc_evaluator", lqc_evaluator=lqc_evaluator)
+    _stub_module(monkeypatch, "app.services.crm.bitrix_service", push_lead_to_bitrix=push_lead_to_bitrix)
+    _stub_module(monkeypatch, "app.utils.dependencies", get_current_user=lambda: None,
+                 validate_tenant_access=MagicMock(name="validate_tenant_access"))
+
+    module = _load_module("_test_chat_products_route", "app/routes/v1/chat.py")
+
+    def set_tenant(plan="S3", status=TenantStatus.ACTIVE, **config):
+        config.setdefault("qualification_questions", QUESTIONS)
+        config.setdefault("chat_products", [{"product_id": PID_1, "title": "Solar Max 5kW"},
+                                            {"product_id": PID_2, "title": "Villa Deluxe"}])
+        tenants["t1"] = Tenant(tenant_id="t1", name="Acme", status=status,
+                               config=TenantConfig(plan=plan, company_name="Acme", **config))
+        return tenants["t1"]
+
+    def start(state="s3_qualifying", step=0, data=None, lead_captured=False, bot_message="What's your budget?"):
+        conversations.add(Conversation(
+            conversation_id="conv-1", tenant_id="t1", current_state=state, current_step_index=step,
+            extracted_lead_data=copy.deepcopy(CONTACT if data is None else data), lead_captured=lead_captured,
+        ))
+        if bot_message:
+            conversations.add_message("conv-1", "assistant", bot_message)
+
+    def send(query, selected_product_id=None, conversation_id="conv-1"):
+        request = ChatRequest(query=query, tenant_id="t1", conversation_id=conversation_id,
+                              selected_product_id=selected_product_id)
+        return asyncio.run(module.chat(request, api_key=None))
+
+    set_tenant()
+    return types.SimpleNamespace(
+        module=module, conversations=conversations, leads=leads, s3=machines["s3_state_machine"],
+        s2=machines["s2_state_machine"], lqc=lqc_evaluator, bitrix=push_lead_to_bitrix,
+        set_tenant=set_tenant, start=start, send=send,
+    )
+
+
+def test_click_in_s3_qualifying_is_not_recorded_as_answer(chat_route):
+    chat_route.start(state="s3_qualifying", step=0)
+
+    response = chat_route.send("I'm interested in Solar Max 5kW", selected_product_id=PID_1)
+
+    chat_route.s3.process_message.assert_not_called()
+    assert response.answer == "Great choice — Solar Max 5kW!\n\nWhat's your budget?"
+    assert response.quick_replies == ["Under 50k", "50k+"]
+    assert (response.current_state, response.current_step_index, response.total_steps) == ("s3_qualifying", 0, 2)
+    assert response.products == []
+
+    data = chat_route.conversations.data()
+    assert "Q1" not in data  # the tap is not the budget answer
+    assert data["name"] == "Ravi" and data["phone"] == "9876543210"
+    assert {k: v for k, v in data["_selected_product"].items() if k != "selected_at"} == {
+        "product_id": PID_1, "title": "Solar Max 5kW"}
+    assert data["_products_of_interest"] == [{"product_id": PID_1, "title": "Solar Max 5kW"}]
+    conversation = chat_route.conversations.conversations["conv-1"]
+    assert (conversation.current_state, conversation.current_step_index) == ("s3_qualifying", 0)
+    assert chat_route.conversations.state_updates == []
+    # Both turns are in the transcript
+    assert chat_route.conversations.messages[-2:] == [
+        {"conversation_id": "conv-1", "role": "user", "content": "I'm interested in Solar Max 5kW"},
+        {"conversation_id": "conv-1", "role": "assistant", "content": response.answer},
+    ]
+
+
+def test_second_click_replaces_selected_product(chat_route):
+    chat_route.start(state="s3_qualifying", step=0)
+
+    chat_route.send("I'm interested in Solar Max 5kW", selected_product_id=PID_1)
+    response = chat_route.send("I'm interested in Villa Deluxe", selected_product_id=PID_2)
+
+    chat_route.s3.process_message.assert_not_called()
+    # The earlier acknowledgement is not repeated in front of the question
+    assert response.answer == "Great choice — Villa Deluxe!\n\nWhat's your budget?"
+    data = chat_route.conversations.data()
+    assert data["_selected_product"]["product_id"] == PID_2
+    assert data["_selected_product"]["title"] == "Villa Deluxe"
+    assert data["_products_of_interest"] == [
+        {"product_id": PID_1, "title": "Solar Max 5kW"},
+        {"product_id": PID_2, "title": "Villa Deluxe"},
+    ]
+
+    chat_route.send("I'm interested in Solar Max 5kW", selected_product_id=PID_1)
+    data = chat_route.conversations.data()
+    assert data["_selected_product"]["product_id"] == PID_1  # last click wins
+    assert [p["product_id"] for p in data["_products_of_interest"]] == [PID_1, PID_2]  # no duplicates
+
+
+def test_legacy_click_without_product_id(chat_route):
+    chat_route.start(state="s3_qualifying", step=0)
+
+    response = chat_route.send("i’m interested in villa deluxe")
+
+    chat_route.s3.process_message.assert_not_called()
+    assert response.answer == "Great choice — Villa Deluxe!\n\nWhat's your budget?"
+    assert chat_route.conversations.data()["_selected_product"]["product_id"] == PID_2
+
+
+def test_unknown_product_id_saves_nothing_and_skips_state_machine(chat_route):
+    chat_route.start(state="s3_qualifying", step=0)
+
+    response = chat_route.send("I'm interested in Old Product", selected_product_id=PID_3)
+
+    chat_route.s3.process_message.assert_not_called()
+    assert response.answer == "What's your budget?"
+    assert response.quick_replies == ["Under 50k", "50k+"]
+    assert chat_route.conversations.extracted_updates == []
+    assert "_selected_product" not in chat_route.conversations.data()
+    assert chat_route.conversations.messages[-1]["content"] == "What's your budget?"
+
+
+def test_click_in_soft_dq_does_not_disqualify(chat_route):
+    chat_route.start(state="s3_soft_dq", step=3, bot_message=SOFT_DQ_PROMPT)
+
+    response = chat_route.send("I'm interested in Solar Max 5kW", selected_product_id=PID_1)
+
+    chat_route.s3.process_message.assert_not_called()
+    assert response.answer == f"Great choice — Solar Max 5kW!\n\n{SOFT_DQ_PROMPT}"
+    assert response.current_state == "s3_soft_dq"
+    assert response.quick_replies == []
+    assert "_s3_status" not in chat_route.conversations.data()
+    assert chat_route.conversations.conversations["conv-1"].current_state == "s3_soft_dq"
+    assert chat_route.leads.leads == {}
+
+
+def test_click_in_contact_reasks_for_contact(chat_route):
+    chat_route.start(state="contact", step=0, data={}, bot_message=CONTACT_ASK)
+
+    response = chat_route.send("I'm interested in Villa Deluxe", selected_product_id=PID_2)
+
+    chat_route.s3.process_message.assert_not_called()
+    assert response.answer == f"Great choice — Villa Deluxe!\n\n{CONTACT_ASK}"
+    assert response.current_state == "contact"
+    assert chat_route.conversations.data()["_selected_product"]["product_id"] == PID_2
+
+
+def test_click_as_first_message_asks_for_contact(chat_route):
+    chat_route.start(state="greeting", step=0, data={}, bot_message=None)
+
+    response = chat_route.send("I'm interested in Villa Deluxe", selected_product_id=PID_2)
+
+    chat_route.s3.process_message.assert_not_called()
+    assert response.answer == f"Great choice — Villa Deluxe!\n\n{CONTACT_ASK}"
+
+
+def test_click_after_product_request_does_not_stack_intro(chat_route):
+    chat_route.start(state="contact", step=0, data={}, bot_message=CONTACT_ASK)
+
+    shown = chat_route.send("what products do you have?")
+    clicked = chat_route.send("I'm interested in Solar Max 5kW", selected_product_id=PID_1)
+    shown_again = chat_route.send("show me your products again")
+
+    chat_route.s3.process_message.assert_not_called()
+    intro = "Here's what we offer — tap one to know more."
+    assert shown.answer == f"{intro}\n\n{CONTACT_ASK}"
+    assert [c.product_id for c in shown.products] == [PID_1, PID_2]
+    assert clicked.answer == f"Great choice — Solar Max 5kW!\n\n{CONTACT_ASK}"
+    assert clicked.products == []
+    assert shown_again.answer == f"{intro}\n\n{CONTACT_ASK}"
+
+
+@pytest.mark.parametrize("answer", ["Custom builds", "Ready-built models", "Not sure, suggest one"])
+def test_s3_qualifying_answers_with_product_words_reach_state_machine(chat_route, answer):
+    # Intercepting these in s3_qualifying repeated the same question forever
+    chat_route.start(state="s3_qualifying", step=0)
+    chat_route.s3.process_message.return_value = _s3_result(
+        step_index=1, question_to_ask="When do you plan to buy?",
+        extracted_data={**CONTACT, "Q1": answer},
+    )
+
+    chat_route.send(answer)
+
+    chat_route.s3.process_message.assert_called_once()
+
+
+def test_click_never_falls_through_when_saving_the_reply_fails(chat_route, monkeypatch):
+    chat_route.start(state="s3_qualifying", step=0)
+    real_add_message = chat_route.conversations.add_message
+
+    def add_message(conversation_id, role, content, sources=[]):
+        if role == "assistant":
+            raise RuntimeError("DynamoDB throttled")
+        return real_add_message(conversation_id, role, content, sources)
+
+    monkeypatch.setattr(chat_route.conversations, "add_message", add_message)
+
+    response = chat_route.send("I'm interested in Solar Max 5kW", selected_product_id=PID_1)
+
+    chat_route.s3.process_message.assert_not_called()  # the tap is not recorded as the budget
+    assert response.answer == "Great choice — Solar Max 5kW!"
+    assert response.current_state == "s3_qualifying"
+    data = chat_route.conversations.data()
+    assert "Q1" not in data
+    assert data["_selected_product"]["product_id"] == PID_1
+
+
+def test_click_after_lead_captured_merges_into_lead_metadata(chat_route):
+    existing = {
+        "name": "Ravi", "phone": "9876543210",
+        "q1": {"label": "Budget", "answer": "80k", "order": 1},
+        "s3_lead_output": {"lead_priority": "High"},
+        "call_requested": True,
+        "call_booking": {"slot": "2026-12-05T10:00"},
+    }
+    chat_route.start(state="completed", step=2, lead_captured=True,
+                     data={**CONTACT, "Q1": "80k"}, bot_message="Thank you! Here's what I've noted: ...")
+    lead = chat_route.leads.add("conv-1", existing)
+
+    first = chat_route.send("I'm interested in Solar Max 5kW", selected_product_id=PID_1)
+    second = chat_route.send("I'm interested in Villa Deluxe", selected_product_id=PID_2)
+
+    chat_route.s3.process_message.assert_not_called()
+    assert first.answer == (
+        "Great choice — Solar Max 5kW! I've noted your interest, and our team will share the details with you."
+    )
+    assert second.current_state == "completed" and second.quick_replies == []
+    metadata = chat_route.leads.leads[lead.lead_id].metadata
+    assert metadata == {
+        **existing,
+        "selected_product": {"label": "Chosen product", "answer": "Villa Deluxe", "order": 0, "product_id": PID_2},
+        "products_of_interest": {"label": "Products of interest", "answer": "Solar Max 5kW, Villa Deluxe", "order": 0},
+    }
+
+
+def test_lead_created_with_selected_product(chat_route):
+    chat_route.set_tenant(lead_qualification_criteria="Budget above 50k")
+    picked = {
+        **CONTACT, "Q1": "80k",
+        "_selected_product": _picked(PID_2, "Villa Deluxe"),
+        "_products_of_interest": [{"product_id": PID_1, "title": "Solar Max 5kW"},
+                                  {"product_id": PID_2, "title": "Villa Deluxe"}],
+    }
+    chat_route.start(state="s3_qualifying", step=1, data=picked, bot_message="When do you plan to buy?")
+    summary = {**CONTACT, "q1": {"label": "Budget", "answer": "80k", "order": 1},
+               "q2": {"label": "Timeline", "answer": "3 months", "order": 2}}
+    chat_route.s3.process_message.side_effect = lambda conversation, user_message, tenant_config, history: _s3_result(
+        next_state="completed", action="show_summary", step_index=2, summary_data=summary, show_actions=True,
+        s3_lead_output={"lead_priority": "High"},
+        extracted_data={**conversation.extracted_lead_data, "Q2": "3 months"},
+    )
+
+    response = chat_route.send("In 3 months")
+
+    chat_route.s3.process_message.assert_called_once()
+    assert "lead_captured" in response.suggested_actions
+    lead = chat_route.leads.only()
+    assert lead.status == LeadStatus.QUALIFIED
+    assert lead.metadata["selected_product"] == {
+        "label": "Chosen product", "answer": "Villa Deluxe", "order": 0, "product_id": PID_2,
+    }
+    assert lead.metadata["products_of_interest"] == {
+        "label": "Products of interest", "answer": "Solar Max 5kW, Villa Deluxe", "order": 0,
+    }
+    assert lead.metadata["q2"] == summary["q2"] and lead.metadata["s3_lead_output"] == {"lead_priority": "High"}
+    # Reserved conversation keys never reach the lead as-is
+    assert not any(key.startswith("_") for key in lead.metadata)
+    assert chat_route.bitrix.call_args.kwargs["metadata"]["selected_product"]["answer"] == "Villa Deluxe"
+    # ... and they stay on the conversation
+    assert chat_route.conversations.data()["_selected_product"]["product_id"] == PID_2
+
+
+def test_lead_created_without_click_has_no_product_keys(chat_route):
+    chat_route.start(state="s3_qualifying", step=1, data={**CONTACT, "Q1": "80k"}, bot_message="When?")
+    chat_route.s3.process_message.return_value = _s3_result(
+        next_state="completed", action="show_summary", step_index=2, summary_data=dict(CONTACT),
+        extracted_data={**CONTACT, "Q1": "80k", "Q2": "soon"},
+    )
+
+    chat_route.send("soon")
+
+    metadata = chat_route.leads.only().metadata
+    assert "selected_product" not in metadata and "products_of_interest" not in metadata
+
+
+def test_lead_update_after_capture_merges_metadata(chat_route):
+    existing = {
+        "name": "Ravi", "phone": "9876543210",
+        "q1": {"label": "Budget", "answer": "80k", "order": 1},
+        "call_requested": True,
+        "call_booking": {"slot": "2026-12-05T10:00"},
+        "selected_product": {"label": "Chosen product", "answer": "Villa Deluxe", "order": 0, "product_id": PID_2},
+    }
+    chat_route.start(state="completed", step=2, lead_captured=True, data={**CONTACT, "Q1": "80k"})
+    lead = chat_route.leads.add("conv-1", existing)
+    new_summary = {"name": "Ravi", "phone": "9123456789", "q1": {"label": "Budget", "answer": "90k", "order": 1}}
+    chat_route.s3.process_message.return_value = _s3_result(
+        next_state="completed", action="show_summary", step_index=2, summary_data=new_summary,
+        extracted_data={**CONTACT, "Q1": "90k", "phone": "9123456789"},
+        s3_lead_output={"lead_priority": "Medium"},
+    )
+
+    chat_route.send("my new number is 9123456789")
+
+    updated = chat_route.leads.leads[lead.lead_id]
+    assert updated.phone == "9123456789"
+    assert updated.metadata == {
+        **existing, **new_summary, "s3_lead_output": {"lead_priority": "Medium"},
+    }
+    assert updated.metadata["call_requested"] is True
+    assert updated.metadata["selected_product"]["product_id"] == PID_2
+
+
+def test_paused_tenant_click_is_not_handled(chat_route):
+    chat_route.set_tenant(status=TenantStatus.PAUSED)
+    chat_route.start(state="s3_qualifying", step=0)
+
+    response = chat_route.send("I'm interested in Solar Max 5kW", selected_product_id=PID_1)
+
+    assert response.current_state == "paused"
+    assert chat_route.conversations.extracted_updates == []
+
+
+def test_click_reply_is_s3_only(chat_route):
+    for plan in ("S1", "S2", "S3_INTERNATIONAL", "S3_MAX", "S3_MAPPING"):
+        tenant = chat_route.set_tenant(plan=plan)
+        conversation = Conversation(conversation_id="conv-1", tenant_id="t1", current_state="qualifying")
+        request = ChatRequest(query="I'm interested in Solar Max 5kW", tenant_id="t1", selected_product_id=PID_1)
+        assert chat_route.module._product_click_reply(conversation, tenant.config, request, 2) is None
+
+
+def test_chat_request_selected_product_id_is_optional():
+    assert ChatRequest(query="hi", tenant_id="t1").selected_product_id is None
+    assert ChatRequest(query="hi", tenant_id="t1", selected_product_id=PID_1).selected_product_id == PID_1
+
+
+# ---------------------------------------------------------------------------
+# Real S3 state machine: the reserved product keys survive its handlers and stay out of
+# question answers and the summary (LLM replaced with a mock)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def s3_machine(monkeypatch):
+    llm = MagicMock(name="llm_service")
+    llm.generate_response.return_value = "80k"
+    llm.analyze_lead_priority.return_value = {
+        "lead_priority": "Medium", "reasoning_summary": "ok", "key_objections": [], "recommended_next_step": "call",
+    }
+    _stub_module(monkeypatch, "app.core.logging_config", get_logger=logging.getLogger)
+    _stub_module(monkeypatch, "app.services.ai.llm_service", llm_service=llm)
+    monkeypatch.setitem(
+        sys.modules, "app.services.chat.text_cleaners",
+        _load_module("_test_chat_products_text_cleaners", "app/services/chat/text_cleaners.py"),
+    )
+    module = _load_module("_test_chat_products_s3_machine", "app/services/chat/s3_state_machine.py")
+    return module.S3ChatStateMachine(), llm
+
+
+def test_s3_handlers_keep_product_keys(s3_machine):
+    machine, llm = s3_machine
+    config = TenantConfig(plan="S3", qualification_questions=QUESTIONS)
+    reserved = {
+        "_selected_product": _picked(PID_2, "Villa Deluxe"),
+        "_products_of_interest": [{"product_id": PID_1, "title": "Solar Max 5kW"},
+                                  {"product_id": PID_2, "title": "Villa Deluxe"}],
+    }
+    conversation = Conversation(conversation_id="c", tenant_id="t1", current_state="s3_qualifying",
+                                current_step_index=0, extracted_lead_data={**CONTACT, **copy.deepcopy(reserved)})
+
+    answered = machine.process_message(conversation, "Around 80k", config, history=[])
+    assert (answered.action, answered.step_index) == ("adaptive_ask", 1)  # budget not skipped/derailed
+    assert answered.extracted_data["Q1"] == "80k"
+    assert {k: answered.extracted_data[k] for k in reserved} == reserved
+
+    soft_dq = conversation.model_copy(update={"current_state": "s3_soft_dq",
+                                              "extracted_lead_data": answered.extracted_data})
+    resumed = machine.process_message(soft_dq, "yes, continue", config, history=[])
+    assert resumed.next_state == "s3_qualifying"
+    assert {k: resumed.extracted_data[k] for k in reserved} == reserved
+
+    closed = machine.process_message(soft_dq, "no thanks", config, history=[])
+    assert closed.next_state == "completed"
+    assert {k: closed.extracted_data[k] for k in reserved} == reserved
+    assert set(closed.summary_data) == {"name", "phone", "q1", "q2"}  # no product keys in the summary
+    sent = llm.analyze_lead_priority.call_args.kwargs["extracted_data"]
+    assert json.loads(json.dumps(sent))["_selected_product"]["title"] == "Villa Deluxe"  # prompt JSON still works

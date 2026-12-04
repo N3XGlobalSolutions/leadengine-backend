@@ -1,6 +1,6 @@
 """Chat Products — product-intent detection and product cards for website chat replies.
 
-When the tenant has chat products (TenantConfig.chat_products, max 3) and the visitor's
+When the tenant has chat products (TenantConfig.chat_products, max 10) and the visitor's
 message shows product intent, the chat reply carries those products as cards (in admin
 order) and the answer gets a one-line intro. Separate from the outbound/WhatsApp
 product catalog (OutboundProduct).
@@ -11,7 +11,8 @@ attach_chat_products() never raises — the chat must not break because of produ
 
 import logging
 import re
-from typing import Any, Iterable, List, Optional
+from datetime import datetime, timezone
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from app.models.conversation import ChatProductCard
 from app.models.tenant import CHAT_PRODUCTS_MAX, is_valid_chat_product_image_id
@@ -22,6 +23,15 @@ logger = logging.getLogger(__name__)
 
 PRODUCTS_INTRO_MESSAGE_KEY = "chat_products_intro"
 PRODUCTS_INTRO_FALLBACK = "Here's what we offer — tap one to know more."
+PRODUCT_SELECTED_MESSAGE_KEY = "chat_product_selected"
+PRODUCT_SELECTED_FALLBACK = "Great choice — {title}!"
+PRODUCT_NOTED_MESSAGE_KEY = "chat_product_noted"
+PRODUCT_NOTED_FALLBACK = "I've noted your interest, and our team will share the details with you."
+
+# Reserved keys in Conversation.extracted_lead_data (internal, like _s3_priority) for the
+# products the visitor tapped "I'm interested" on
+SELECTED_PRODUCT_KEY = "_selected_product"  # {"product_id", "title", "selected_at"}: last click wins
+PRODUCTS_OF_INTEREST_KEY = "_products_of_interest"  # [{"product_id", "title"}]: every product clicked
 
 # Whole-word / whole-phrase, case-insensitive. Deliberately strong signals only: broad words such as
 # "options", "plans", "services" or "range" also appear in ordinary qualification answers
@@ -130,7 +140,7 @@ def has_product_intent(message: str, products: Optional[Iterable[Any]] = None) -
 
 
 def build_product_cards(products: Optional[Iterable[Any]]) -> List[ChatProductCard]:
-    """Build chat product cards in admin order (max 3); malformed products are logged and skipped."""
+    """Build chat product cards in admin order (max 10); malformed products are logged and skipped."""
     cards: List[ChatProductCard] = []
     for index, product in enumerate(products or []):
         if len(cards) >= CHAT_PRODUCTS_MAX:
@@ -228,3 +238,123 @@ def attach_chat_products(response: Any, products: Optional[Iterable[Any]], messa
     except Exception as e:
         logger.warning(f"Chat products skipped: {e}", exc_info=True)
     return response
+
+
+# ---------------------------------------------------------------------------
+# "I'm interested" taps on a product card
+# ---------------------------------------------------------------------------
+
+# The text a card's button sends: "I'm interested in <title>" (straight or curly apostrophe)
+_INTERESTED_IN_RE = re.compile(r"i['’]m\s+interested\s+in\s+(.+)", re.IGNORECASE | re.DOTALL)
+
+
+def _normalize_title(title: str) -> str:
+    return " ".join(title.split()).casefold()
+
+
+def resolve_product_click(
+    products: Optional[Iterable[Any]], message: Optional[str], selected_product_id: Optional[str] = None
+) -> Tuple[bool, Optional[ChatProductCard]]:
+    """Is the message a tap on a product card's "I'm interested" button, and on which product?
+
+    With selected_product_id (sent by the chat widget) the product is looked up by id only — a
+    title from the client is never trusted: (True, product), or (True, None) when no current
+    product has that id (e.g. it was deleted). Without an id (older cached widgets) the whole
+    message must be exactly "I'm interested in <title>" for a current product title
+    (case-insensitive): (True, product); anything else is an ordinary message: (False, None).
+    Never raises.
+    """
+    try:
+        cards = build_product_cards(products)
+        if isinstance(selected_product_id, str) and selected_product_id.strip():
+            wanted = selected_product_id.strip().lower()
+            return True, next((c for c in cards if c.product_id.lower() == wanted), None)
+
+        match = _INTERESTED_IN_RE.fullmatch(message.strip()) if isinstance(message, str) else None
+        if match:
+            title = _normalize_title(match.group(1))
+            product = next((c for c in cards if _normalize_title(c.title) == title), None)
+            if product is not None:
+                return True, product
+    except Exception as e:
+        logger.warning(f"Chat products: product click not resolved: {e}")
+    return False, None
+
+
+def record_product_selection(
+    data: Dict[str, Any], product: ChatProductCard, selected_at: Optional[str] = None
+) -> Dict[str, Any]:
+    """Remember the tapped product in the conversation's extracted_lead_data (in place; returned).
+
+    _selected_product is replaced (last click wins); _products_of_interest gets the product
+    appended unless it is already there (by product_id, first-click order). Titles are a snapshot
+    at click time — admins can rename or delete products later.
+    """
+    data[SELECTED_PRODUCT_KEY] = {
+        "product_id": product.product_id,
+        "title": product.title,
+        "selected_at": selected_at or datetime.now(timezone.utc).isoformat(),
+    }
+    interests = [
+        item for item in (data.get(PRODUCTS_OF_INTEREST_KEY) or [])
+        if isinstance(item, dict) and item.get("product_id")
+    ]
+    if all(item.get("product_id") != product.product_id for item in interests):
+        interests.append({"product_id": product.product_id, "title": product.title})
+    data[PRODUCTS_OF_INTEREST_KEY] = interests
+    return data
+
+
+def product_lead_metadata(data: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Lead metadata entries for the products picked in chat ({} when none). Never raises.
+
+    selected_product: {"label": "Chosen product", "answer": <title>, "order": 0, "product_id": <id>}
+    products_of_interest: {"label": "Products of interest", "answer": "<A>, <B>", "order": 0},
+    only when 2+ distinct products were clicked.
+    """
+    metadata: Dict[str, Any] = {}
+    try:
+        data = data or {}
+        selected = data.get(SELECTED_PRODUCT_KEY)
+        if isinstance(selected, dict) and selected.get("title"):
+            metadata["selected_product"] = {
+                "label": "Chosen product",
+                "answer": selected["title"],
+                "order": 0,
+                "product_id": selected.get("product_id"),
+            }
+        interests = [
+            item for item in (data.get(PRODUCTS_OF_INTEREST_KEY) or [])
+            if isinstance(item, dict) and item.get("title")
+        ]
+        if len(interests) >= 2:
+            metadata["products_of_interest"] = {
+                "label": "Products of interest",
+                "answer": ", ".join(item["title"] for item in interests),
+                "order": 0,
+            }
+    except Exception as e:
+        logger.warning(f"Chat products: lead metadata skipped: {e}")
+    return metadata
+
+
+def _localized(language: Optional[str], key: str, fallback: str, **kwargs: Any) -> str:
+    try:
+        from app.utils.localization import get_message
+
+        message = get_message(language or "en", key, **kwargs)
+        if isinstance(message, str) and message.strip():
+            return message
+    except Exception as e:
+        logger.warning(f"Chat products: localization of {key} failed: {e}")
+    return fallback.format(**kwargs)
+
+
+def get_product_selected_message(language: Optional[str], title: str) -> str:
+    """Short acknowledgement of the tapped product ("Great choice — <title>!"), English fallback."""
+    return _localized(language, PRODUCT_SELECTED_MESSAGE_KEY, PRODUCT_SELECTED_FALLBACK, title=title)
+
+
+def get_product_noted_message(language: Optional[str]) -> str:
+    """Follow-up for a product tap after the chat is over ("I've noted your interest ...")."""
+    return _localized(language, PRODUCT_NOTED_MESSAGE_KEY, PRODUCT_NOTED_FALLBACK)
