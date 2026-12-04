@@ -2,7 +2,7 @@
 
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Optional
+from typing import List, Optional
 
 from pydantic import BaseModel, Field
 
@@ -46,6 +46,15 @@ class OutboundLead(BaseModel):
     delivered_at: Optional[datetime] = None
     read_at: Optional[datetime] = None
     replied_at: Optional[datetime] = None
+    # Set only by the paged leads endpoint, for leads that have an AI conversation
+    conversation_id: Optional[str] = None
+
+
+class OutboundLeadPage(BaseModel):
+    """One page of campaign leads. Pass next_cursor back to get the following page."""
+
+    items: List[OutboundLead]
+    next_cursor: Optional[str] = None
 
 
 class OutboundLeadCreate(BaseModel):
@@ -56,6 +65,39 @@ class OutboundLeadCreate(BaseModel):
     raw_phone: Optional[str] = None
     status: OutboundLeadStatus = OutboundLeadStatus.VALID
     error_reason: Optional[str] = None
+
+
+MANUAL_LEADS_MAX = 500
+
+
+class ManualLeadInput(BaseModel):
+    """One lead typed in by hand."""
+
+    name: Optional[str] = Field(default=None, max_length=120)
+    phone: str = Field(min_length=1, max_length=40)
+
+
+class ManualLeadsRequest(BaseModel):
+    """Leads entered by hand on the campaign page (instead of a file)."""
+
+    leads: List[ManualLeadInput] = Field(min_length=1, max_length=MANUAL_LEADS_MAX)
+
+
+class ManualLeadRejected(BaseModel):
+    """A manual lead that was not added, and why."""
+
+    name: str = ""
+    phone: str
+    reason: str
+
+
+class ManualLeadsResult(BaseModel):
+    """Result of adding manual leads."""
+
+    added: int
+    invalid: List[ManualLeadRejected] = Field(default_factory=list)
+    duplicates: List[ManualLeadRejected] = Field(default_factory=list)
+    total_leads: int
 
 
 class OutboundLeadUpdate(BaseModel):

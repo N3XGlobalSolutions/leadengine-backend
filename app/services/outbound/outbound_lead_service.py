@@ -1,5 +1,6 @@
 """Outbound lead service — file parsing, phone normalization, deduplication."""
 
+import base64
 import csv
 import io
 import re
@@ -246,6 +247,56 @@ class OutboundLeadService:
 
         return summary, invalid_leads, duplicate_leads
 
+    def add_manual_leads(
+        self,
+        campaign_id: str,
+        tenant_id: str,
+        entries: List[Tuple[Optional[str], str]],
+    ) -> Tuple[int, List[Dict], List[Dict]]:
+        """Add hand-typed (name, phone) leads to a campaign, with the same phone rules as file uploads.
+
+        Unlike a file upload, duplicates are also checked against leads already in the
+        campaign (one indexed GSI1 lookup per phone, no scans).
+        Returns (added_count, invalid, duplicates).
+        """
+        valid: List[OutboundLeadCreate] = []
+        invalid: List[Dict] = []
+        duplicates: List[Dict] = []
+        seen = set()
+
+        for name, raw_phone in entries:
+            name = (name or "").strip() or None
+            raw_phone = (raw_phone or "").strip()
+            normalized, error = self.normalize_phone(raw_phone)
+            if error:
+                invalid.append({"name": name or "", "phone": raw_phone, "reason": error})
+                continue
+            if normalized in seen:
+                duplicates.append({"name": name or "", "phone": raw_phone, "reason": "Entered more than once"})
+                continue
+            seen.add(normalized)
+            if self._phone_in_campaign(campaign_id, normalized):
+                duplicates.append({"name": name or "", "phone": raw_phone, "reason": "Already in this campaign"})
+                continue
+            valid.append(OutboundLeadCreate(name=name, phone=normalized, raw_phone=raw_phone, status=OutboundLeadStatus.VALID))
+
+        self._batch_store_leads(campaign_id, tenant_id, valid)
+        logger.info(
+            f"Manual leads for campaign {campaign_id}: {len(valid)} added, "
+            f"{len(invalid)} invalid, {len(duplicates)} duplicates"
+        )
+        return len(valid), invalid, duplicates
+
+    def _phone_in_campaign(self, campaign_id: str, phone: str) -> bool:
+        """True if this campaign already has a lead with this E.164 phone (GSI1 key lookup)."""
+        response = get_dynamodb_table().query(
+            IndexName="GSI1",
+            KeyConditionExpression="GSI1PK = :pk AND GSI1SK = :sk",
+            ExpressionAttributeValues={":pk": f"OB_PHONE#{phone}", ":sk": f"CAMPAIGN#{campaign_id}"},
+            Limit=1,
+        )
+        return bool(response.get("Items"))
+
     # ── DynamoDB Lead Storage ─────────────────────────────────────────
 
     def _batch_store_leads(
@@ -331,6 +382,126 @@ class OutboundLeadService:
         paginated = items[skip : skip + limit]
 
         return [self._item_to_lead(item) for item in paginated]
+
+    # Upper bound on leads examined per page request, so a search with few matches in a
+    # huge campaign can't run into the Lambda timeout. The caller continues with next_cursor.
+    PAGE_MAX_EXAMINED = 5000
+
+    @staticmethod
+    def encode_lead_cursor(sk: str) -> str:
+        return base64.urlsafe_b64encode(sk.encode()).decode().rstrip("=")
+
+    @staticmethod
+    def decode_lead_cursor(cursor: str) -> str:
+        """Return the lead sort key the cursor points at; ValueError if it isn't a lead cursor."""
+        try:
+            padded = cursor + "=" * (-len(cursor) % 4)
+            sk = base64.urlsafe_b64decode(padded.encode()).decode()
+        except Exception as e:
+            raise ValueError("Invalid cursor") from e
+        if not sk.startswith("LEAD#"):
+            raise ValueError("Invalid cursor")
+        return sk
+
+    @staticmethod
+    def _lead_matches(item: Dict[str, Any], status: Optional[str], search: str) -> bool:
+        if status:
+            if status == "REPLIED":
+                if not item.get("replied_at"):
+                    return False
+            elif item.get("message_status") != status:
+                return False
+        if search:
+            name = (item.get("name") or "").lower()
+            phone = item.get("phone") or ""
+            if search.lower() not in name and search not in phone:
+                return False
+        return True
+
+    def list_leads_page(
+        self,
+        campaign_id: str,
+        limit: int = 50,
+        cursor: Optional[str] = None,
+        status: Optional[str] = None,
+        search: Optional[str] = None,
+    ) -> Tuple[List[OutboundLead], Optional[str]]:
+        """Return one page of a campaign's leads and the cursor for the next page.
+
+        Reads leads from DynamoDB in key order and stops as soon as the page is full,
+        so a request costs about one page of reads, not the whole campaign.
+        Raises ValueError for a malformed cursor.
+        """
+        table = get_dynamodb_table()
+        pk = f"OB_CAMPAIGN#{campaign_id}"
+        search = (search or "").strip()
+        filtering = bool(status or search)
+
+        query_kwargs: Dict[str, Any] = {
+            "KeyConditionExpression": "PK = :pk AND begins_with(SK, :sk)",
+            "ExpressionAttributeValues": {":pk": pk, ":sk": "LEAD#"},
+            "ScanIndexForward": True,
+            # Without filters every item read is returned, so read exactly one page.
+            "Limit": 500 if filtering else limit,
+        }
+        if cursor:
+            query_kwargs["ExclusiveStartKey"] = {"PK": pk, "SK": self.decode_lead_cursor(cursor)}
+
+        matched: List[Dict[str, Any]] = []
+        examined = 0
+        while True:
+            response = table.query(**query_kwargs)
+            batch = response.get("Items", [])
+            has_more_after_batch = "LastEvaluatedKey" in response
+
+            for index, item in enumerate(batch):
+                examined += 1
+                if self._lead_matches(item, status, search):
+                    matched.append(item)
+                is_last = index == len(batch) - 1 and not has_more_after_batch
+                if (len(matched) == limit or examined >= self.PAGE_MAX_EXAMINED) and not is_last:
+                    # Stop here; the next page starts right after this item.
+                    leads = self.attach_conversation_ids([self._item_to_lead(i) for i in matched])
+                    return leads, self.encode_lead_cursor(item["SK"])
+
+            if not has_more_after_batch:
+                leads = self.attach_conversation_ids([self._item_to_lead(i) for i in matched])
+                return leads, None
+            query_kwargs["ExclusiveStartKey"] = response["LastEvaluatedKey"]
+
+    def attach_conversation_ids(self, leads: List[OutboundLead]) -> List[OutboundLead]:
+        """Fill conversation_id for leads that replied, using one batch read of their lead→conversation links."""
+        replied = [lead for lead in leads if lead.replied_at]
+        if not replied:
+            return leads
+
+        table = get_dynamodb_table()
+        client = table.meta.client
+        by_lead: Dict[str, str] = {}
+        try:
+            for start in range(0, len(replied), 100):  # BatchGetItem takes at most 100 keys
+                request = {
+                    table.name: {
+                        "Keys": [{"PK": f"OB_LEAD_CONV#{lead.lead_id}", "SK": "METADATA"} for lead in replied[start:start + 100]],
+                        "ProjectionExpression": "PK, conversation_id",
+                    }
+                }
+                for _attempt in range(3):
+                    response = client.batch_get_item(RequestItems=request)
+                    for item in response.get("Responses", {}).get(table.name, []):
+                        conv_id = item.get("conversation_id")
+                        if conv_id:
+                            by_lead[item["PK"].replace("OB_LEAD_CONV#", "", 1)] = conv_id
+                    request = response.get("UnprocessedKeys") or {}
+                    if not request:
+                        break
+        except ClientError as e:
+            # Links are a convenience; the leads list must still load without them.
+            logger.warning(f"Could not load conversation links for campaign leads: {e}")
+
+        for lead in replied:
+            lead.conversation_id = by_lead.get(lead.lead_id)
+        return leads
 
     def count_leads(self, campaign_id: str) -> int:
         """Count total leads for a campaign."""

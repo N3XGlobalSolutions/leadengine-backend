@@ -21,7 +21,10 @@ from app.models.outbound.campaign import (
 )
 from app.models.outbound.outbound_lead import (
     OutboundLead,
+    OutboundLeadPage,
     OutboundLeadUpdate,
+    ManualLeadsRequest,
+    ManualLeadsResult,
     UploadSummary,
     MessageStatus,
 )
@@ -304,6 +307,51 @@ async def upload_leads(
     }
 
 
+@router.post("/{tenant_id}/campaigns/{campaign_id}/leads/manual", response_model=ManualLeadsResult)
+async def add_manual_leads(
+    tenant_id: str,
+    campaign_id: str,
+    body: ManualLeadsRequest,
+    current_user: UserResponse = Depends(get_current_user),
+):
+    """Add leads typed in by hand (up to 500 per request) to a DRAFT or READY campaign."""
+    await validate_tenant_access(tenant_id, current_user)
+
+    campaign = campaign_service.get_campaign(campaign_id)
+    if not campaign:
+        raise HTTPException(status_code=404, detail="Campaign not found")
+    if campaign.tenant_id != tenant_id:
+        raise HTTPException(status_code=403, detail="Campaign does not belong to this tenant")
+    if campaign.status not in (CampaignStatus.DRAFT, CampaignStatus.READY):
+        raise HTTPException(status_code=400, detail="Can only add leads to DRAFT or READY campaigns")
+
+    added, invalid, duplicates = outbound_lead_service.add_manual_leads(
+        campaign_id=campaign_id,
+        tenant_id=tenant_id,
+        entries=[(lead.name, lead.phone) for lead in body.leads],
+    )
+
+    lead_count = outbound_lead_service.count_leads(campaign_id) if added else campaign.total_leads
+    if added:
+        campaign_service.update_lead_count(campaign_id, lead_count)
+        # Same rule as file uploads: a DRAFT with a message and leads becomes READY.
+        campaign = campaign_service.get_campaign(campaign_id)
+        if campaign and campaign.message_template and lead_count > 0 and campaign.status == CampaignStatus.DRAFT:
+            campaign_service.update_campaign_status(campaign_id, CampaignStatus.READY)
+
+        campaign_audit_service.log_action(CampaignAuditCreate(
+            campaign_id=campaign_id,
+            tenant_id=tenant_id,
+            action=CampaignAuditAction.LEADS_IMPORTED,
+            user_id=current_user.user_id,
+            user_name=current_user.full_name,
+            description=f"Added {added} lead(s) manually: {len(invalid)} invalid, {len(duplicates)} duplicates",
+            metadata={"source": "manual", "valid": added, "invalid": len(invalid), "duplicates": len(duplicates)},
+        ))
+
+    return ManualLeadsResult(added=added, invalid=invalid, duplicates=duplicates, total_leads=lead_count)
+
+
 @router.get("/{tenant_id}/campaigns/{campaign_id}/leads", response_model=List[OutboundLead])
 async def list_campaign_leads(
     tenant_id: str,
@@ -311,10 +359,14 @@ async def list_campaign_leads(
     status_filter: Optional[str] = Query(None, alias="status"),
     search: Optional[str] = None,
     skip: int = Query(0, ge=0),
-    limit: int = Query(100, ge=1, le=500),
+    limit: int = Query(100, ge=1),
     current_user: UserResponse = Depends(get_current_user),
 ):
-    """List leads for a campaign with optional filtering and search."""
+    """List leads for a campaign with optional filtering and search.
+
+    Kept for older clients; new code should use /leads/page. A limit above 500 is
+    capped at 500 instead of being rejected.
+    """
     await validate_tenant_access(tenant_id, current_user)
 
     campaign = campaign_service.get_campaign(campaign_id)
@@ -328,8 +380,44 @@ async def list_campaign_leads(
         status=status_filter,
         search=search,
         skip=skip,
-        limit=limit,
+        limit=min(limit, 500),
     )
+
+
+@router.get("/{tenant_id}/campaigns/{campaign_id}/leads/page", response_model=OutboundLeadPage)
+async def list_campaign_leads_page(
+    tenant_id: str,
+    campaign_id: str,
+    status_filter: Optional[str] = Query(None, alias="status"),
+    search: Optional[str] = Query(None, max_length=100),
+    cursor: Optional[str] = Query(None, max_length=512),
+    limit: int = Query(50, ge=1, le=200),
+    current_user: UserResponse = Depends(get_current_user),
+):
+    """One page of a campaign's leads; pass next_cursor back as cursor for the next page.
+
+    Each request reads only about one page from DynamoDB, however large the campaign is.
+    Leads that replied carry their conversation_id.
+    """
+    await validate_tenant_access(tenant_id, current_user)
+
+    campaign = campaign_service.get_campaign(campaign_id)
+    if not campaign:
+        raise HTTPException(status_code=404, detail="Campaign not found")
+    if campaign.tenant_id != tenant_id:
+        raise HTTPException(status_code=403, detail="Campaign does not belong to this tenant")
+
+    try:
+        items, next_cursor = outbound_lead_service.list_leads_page(
+            campaign_id=campaign_id,
+            limit=limit,
+            cursor=cursor,
+            status=status_filter,
+            search=search,
+        )
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid cursor")
+    return OutboundLeadPage(items=items, next_cursor=next_cursor)
 
 
 @router.put("/{tenant_id}/campaigns/{campaign_id}/leads/{lead_id}", response_model=OutboundLead)

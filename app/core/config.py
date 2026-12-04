@@ -117,7 +117,7 @@ class Settings(BaseSettings):
         explicit = os.getenv("DYNAMODB_TABLE_NAME")
         if explicit and self.APP_ENV == "production":
             return explicit
-        return f"qbot-prod-backup"
+        return f"test_leadengine"
 
     @computed_field
     @property
