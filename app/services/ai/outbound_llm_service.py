@@ -1,4 +1,5 @@
-"""AWS Bedrock LLM service dedicated to Outbound AI Agent reasoning using GLM-5."""
+"""AWS Bedrock LLM service for the Outbound AI agent. The reply model is chosen per client
+(AI Settings); see app/services/outbound/llm_models.py."""
 
 import json
 import os
@@ -16,7 +17,7 @@ logger = get_logger(__name__)
 
 
 class OutboundLLMService:
-    """Independent LLM service using zai.glm-5 on AWS Bedrock."""
+    """Bedrock Converse calls for the outbound agent; the model can be set per call."""
 
     def __init__(self):
         self.region = settings.AWS_REGION
@@ -89,10 +90,11 @@ class OutboundLLMService:
         return self._client
 
     def calculate_cost(self, prompt_tokens: int, completion_tokens: int,
-                       cache_read_tokens: int = 0, cache_write_tokens: int = 0) -> float:
+                       cache_read_tokens: int = 0, cache_write_tokens: int = 0,
+                       model_id: Optional[str] = None) -> float:
         """USD cost of one invocation at AWS Bedrock list prices (see pricing.py)."""
         from app.services.outbound.pricing import llm_cost_usd
-        return llm_cost_usd(self.llm_model_id, prompt_tokens, completion_tokens,
+        return llm_cost_usd(model_id or self.llm_model_id, prompt_tokens, completion_tokens,
                             cache_read_tokens, cache_write_tokens)
 
     def converse(
@@ -102,7 +104,8 @@ class OutboundLLMService:
         tools: Optional[List[Dict[str, Any]]] = None,
         temperature: float = 0.7,
         max_tokens: int = 2048,
-        max_retries: int = 3
+        max_retries: int = 3,
+        model_id: Optional[str] = None,
     ) -> Tuple[Dict[str, Any], float, Dict[str, int], float]:
         """Call Bedrock converse API with retry logic and telemetry tracking.
 
@@ -113,6 +116,7 @@ class OutboundLLMService:
             temperature: Prompt reasoning temperature
             max_tokens: Completion response limit
             max_retries: Number of exponential backoff retry cycles
+            model_id: Bedrock model to use (the client's choice); defaults to BEDROCK_LLM_MODEL_ID
 
         Returns:
             Tuple of:
@@ -121,9 +125,12 @@ class OutboundLLMService:
             - token_usage: Dict containing prompt, completion, and total tokens
             - cost: Estimated USD cost of the invocation
         """
+        from app.services.outbound.llm_models import resolve_model_id, request_fields
+
+        model = resolve_model_id(model_id or self.llm_model_id)
         # Build Converse parameters
         params: Dict[str, Any] = {
-            "modelId": self.llm_model_id,
+            "modelId": model,
             "messages": messages,
             "inferenceConfig": {
                 "maxTokens": max_tokens,
@@ -139,13 +146,17 @@ class OutboundLLMService:
                 "tools": tools
             }
 
+        extra = request_fields(model)
+        if extra:
+            params["additionalModelRequestFields"] = extra
+
         start_time = time.time()
         attempt = 1
         backoff_sec = 2
 
         while attempt <= max_retries:
             try:
-                logger.info(f"[OutboundLLM] Invoking {self.llm_model_id} (Attempt {attempt}/{max_retries})")
+                logger.info(f"[OutboundLLM] Invoking {model} (Attempt {attempt}/{max_retries})")
                 response = self.client.converse(**params)
                 latency = time.time() - start_time
 
@@ -168,7 +179,7 @@ class OutboundLLMService:
                     "total": total_tokens
                 }
 
-                cost = self.calculate_cost(prompt_tokens, completion_tokens, cache_read, cache_write)
+                cost = self.calculate_cost(prompt_tokens, completion_tokens, cache_read, cache_write, model_id=model)
                 
                 logger.debug(
                     f"[OutboundLLM] Successfully generated response in {latency:.2f}s. "

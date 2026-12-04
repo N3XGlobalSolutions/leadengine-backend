@@ -57,6 +57,17 @@ async def update_ai_settings(
             detail=f"Prompt / Instructions must be at most {MAX_AGENT_INSTRUCTIONS_CHARS} characters.",
         )
 
+    # Reply model: only models from the catalogue; "" or null means the system default.
+    if "llm_model_id" in data:
+        from app.services.outbound.llm_models import is_selectable
+        model_id = (data.get("llm_model_id") or "").strip() or None
+        if model_id and not is_selectable(model_id):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Choose one of the AI models listed on the AI Settings page.",
+            )
+        data["llm_model_id"] = model_id
+
     settings = outbound_db_service.get_agent_settings(tenant_id)
     # Update Pydantic fields
     dict_repr = settings.model_dump()
@@ -66,6 +77,18 @@ async def update_ai_settings(
             
     updated = OutboundAgentSettings(**dict_repr)
     return outbound_db_service.save_agent_settings(updated)
+
+
+@router.get("/{tenant_id}/settings/ai/models")
+async def list_ai_models(
+    tenant_id: str,
+    current_user: UserResponse = Depends(get_current_user)
+):
+    """AI models this client can choose for WhatsApp replies, with prices and what each is good for."""
+    await validate_tenant_access(tenant_id, current_user)
+    from app.services.outbound.llm_models import catalog_for_tenant
+    settings = outbound_db_service.get_agent_settings(tenant_id)
+    return catalog_for_tenant(settings.llm_model_id)
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -257,7 +280,9 @@ async def get_pricing(
     await validate_tenant_access(tenant_id, current_user)
     from app.services.ai.outbound_llm_service import outbound_llm_service
     from app.services.outbound.pricing import pricing_info
-    return pricing_info(outbound_llm_service.llm_model_id, outbound_llm_service.embedding_model_id)
+    from app.services.outbound.llm_models import model_for_settings
+    model_id = model_for_settings(outbound_db_service.get_agent_settings(tenant_id))
+    return pricing_info(model_id, outbound_llm_service.embedding_model_id)
 
 
 @router.get("/{tenant_id}/analytics")
@@ -276,6 +301,7 @@ def build_outbound_analytics(tenant_id: str, days: int = 30) -> Dict[str, Any]:
     from app.services.ai.outbound_llm_service import outbound_llm_service
     from app.services.outbound.campaign_service import campaign_service
     from app.services.outbound.pricing import pricing_info, to_inr
+    from app.services.outbound.llm_models import model_for_settings
 
     now = datetime.now(timezone.utc)
     conversations = outbound_db_service.list_tenant_conversations(tenant_id)
@@ -401,7 +427,10 @@ def build_outbound_analytics(tenant_id: str, days: int = 30) -> Dict[str, Any]:
         "tenant_id": tenant_id,
         "generated_at": now.isoformat(),
         "period_days": days,
-        "pricing": pricing_info(outbound_llm_service.llm_model_id, outbound_llm_service.embedding_model_id),
+        "pricing": pricing_info(
+            model_for_settings(outbound_db_service.get_agent_settings(tenant_id)),
+            outbound_llm_service.embedding_model_id,
+        ),
         "totals": totals,
         "leads": leads,
         "stages": stage_counts,

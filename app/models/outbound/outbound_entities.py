@@ -191,6 +191,9 @@ class OutboundAgentSettings(BaseModel):
     enable_scheduling: bool = True
     enable_product_search: bool = True
     enable_knowledge_search: bool = True
+    # Bedrock model for WhatsApp replies (see app/services/outbound/llm_models.py).
+    # None = the system default (BEDROCK_LLM_MODEL_ID).
+    llm_model_id: Optional[str] = None
 
 
 class OutboundCalendarSettings(BaseModel):

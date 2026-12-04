@@ -141,6 +141,7 @@ class OutboundDBService:
                 enable_scheduling=bool(item.get("enable_scheduling", True)),
                 enable_product_search=bool(item.get("enable_product_search", True)),
                 enable_knowledge_search=bool(item.get("enable_knowledge_search", True)),
+                llm_model_id=item.get("llm_model_id") or None,
             )
         except Exception:
             return OutboundAgentSettings(tenant_id=tenant_id)
@@ -168,6 +169,8 @@ class OutboundDBService:
             "enable_knowledge_search": settings.enable_knowledge_search,
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }
+        if settings.llm_model_id:
+            item["llm_model_id"] = settings.llm_model_id
         table.put_item(Item=item)
         return settings
 

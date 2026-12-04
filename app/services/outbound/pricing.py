@@ -1,27 +1,22 @@
 """Token pricing and cost conversion for the WhatsApp outbound AI.
 
-Prices are AWS Bedrock on-demand (standard tier) list prices for Asia Pacific
-(Mumbai, ap-south-1), taken from the AWS public price list
-(offers/v1.0/aws/AmazonBedrock, publication 2026-11-25):
-
-- GLM 5 (zai.glm-5):          $0.0012 per 1K input tokens, $0.00384 per 1K output tokens
+Reply-model prices come from the model catalogue (llm_models.py): AWS Bedrock on-demand
+(standard tier) list prices for Asia Pacific (Mumbai, ap-south-1). Embeddings:
 - Titan Text Embeddings V2:   $0.000024 per 1K input tokens
 
-GLM 5 has no cached-token price on Bedrock (prompt caching is not offered for
-this model), so cache tokens are tracked but priced at the input rate until a
-model with caching is used.
+None of the catalogue models offers prompt caching on Bedrock, so cache tokens are
+tracked but priced at the input rate.
 
-Every value can be overridden with environment variables so prices or the
-exchange rate can be updated without a code change.
+The OUTBOUND_LLM_*_PRICE_PER_1K environment variables override the price of the
+default model (BEDROCK_LLM_MODEL_ID) only, so a price can be corrected without a code
+change; the exchange rate can be overridden the same way.
 """
-
 import os
 from typing import Dict
 
 # USD per 1,000 tokens
-DEFAULT_PRICES: Dict[str, Dict[str, float]] = {
-    "zai.glm-5": {"input": 0.0012, "output": 0.00384, "cache_read": 0.0012, "cache_write": 0.0012},
-    "amazon.titan-embed-text-v2:0": {"input": 0.000024},
+EMBEDDING_PRICES: Dict[str, float] = {
+    "amazon.titan-embed-text-v2:0": 0.000024,
 }
 
 # ECB reference rate for 2026-11-25 (1 USD = 92.24 INR)
@@ -47,20 +42,24 @@ def usd_inr_rate_date() -> str:
 
 
 def llm_prices(model_id: str) -> Dict[str, float]:
-    """USD per 1K tokens for the reply model (env overrides win)."""
-    base = DEFAULT_PRICES.get(model_id, DEFAULT_PRICES["zai.glm-5"])
-    input_price = _env_float("OUTBOUND_LLM_INPUT_PRICE_PER_1K", base["input"])
-    return {
-        "input": input_price,
-        "output": _env_float("OUTBOUND_LLM_OUTPUT_PRICE_PER_1K", base["output"]),
-        "cache_read": _env_float("OUTBOUND_LLM_CACHE_READ_PRICE_PER_1K", base.get("cache_read", input_price)),
-        "cache_write": _env_float("OUTBOUND_LLM_CACHE_WRITE_PRICE_PER_1K", base.get("cache_write", input_price)),
-    }
+    """USD per 1K tokens for a reply model (env overrides apply to the default model only)."""
+    from app.services.outbound.llm_models import get_model, default_model_id
+
+    model = get_model(model_id) or get_model(default_model_id()) or get_model("zai.glm-5")
+    input_price = model.input_per_1m / 1000.0
+    output_price = model.output_per_1m / 1000.0
+    cache_read = cache_write = input_price
+    if model.id == default_model_id():
+        input_price = _env_float("OUTBOUND_LLM_INPUT_PRICE_PER_1K", input_price)
+        output_price = _env_float("OUTBOUND_LLM_OUTPUT_PRICE_PER_1K", output_price)
+        cache_read = _env_float("OUTBOUND_LLM_CACHE_READ_PRICE_PER_1K", input_price)
+        cache_write = _env_float("OUTBOUND_LLM_CACHE_WRITE_PRICE_PER_1K", input_price)
+    return {"input": input_price, "output": output_price, "cache_read": cache_read, "cache_write": cache_write}
 
 
 def embedding_price(model_id: str) -> float:
-    base = DEFAULT_PRICES.get(model_id, DEFAULT_PRICES["amazon.titan-embed-text-v2:0"])
-    return _env_float("OUTBOUND_EMBEDDING_PRICE_PER_1K", base["input"])
+    base = EMBEDDING_PRICES.get(model_id, EMBEDDING_PRICES["amazon.titan-embed-text-v2:0"])
+    return _env_float("OUTBOUND_EMBEDDING_PRICE_PER_1K", base)
 
 
 def llm_cost_usd(model_id: str, input_tokens: int, output_tokens: int,
@@ -85,8 +84,12 @@ def to_inr(usd: float) -> float:
 
 def pricing_info(llm_model_id: str, embedding_model_id: str) -> Dict[str, object]:
     """Pricing details shown on the analytics page so every number can be traced."""
+    from app.services.outbound.llm_models import get_model
+
     p = llm_prices(llm_model_id)
     rate = usd_inr_rate()
+    model = get_model(llm_model_id)
+    model_name = model.name if model else llm_model_id
     return {
         "llm_model": llm_model_id,
         "embedding_model": embedding_model_id,
@@ -107,9 +110,11 @@ def pricing_info(llm_model_id: str, embedding_model_id: str) -> Dict[str, object
         "usd_inr_rate": rate,
         "usd_inr_rate_date": usd_inr_rate_date(),
         "source": PRICE_SOURCE,
-        "prompt_caching_supported": llm_model_id.startswith(("anthropic.", "amazon.nova", "us.anthropic.", "apac.anthropic.")),
+        "llm_model_name": model_name,
+        "prompt_caching_supported": False,
         "note": (
-            "GLM 5 on Bedrock has no prompt caching, so cached tokens stay 0. "
-            "WhatsApp (Meta) conversation charges are billed by Meta and are not included."
+            f"{model_name} on Bedrock has no prompt caching, so cached tokens stay 0. "
+            "Each AI call is priced at the model in use when it ran, so costs stay correct after "
+            "switching models. WhatsApp (Meta) conversation charges are billed by Meta and are not included."
         ),
     }

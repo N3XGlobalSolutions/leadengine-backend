@@ -8,6 +8,7 @@ from app.services.ai.outbound.conversation_pipeline import OutboundAISession
 from app.services.ai.outbound.tool_registry import outbound_tool_registry
 from app.services.ai.outbound.tool_executor import outbound_tool_executor
 from app.services.ai.outbound_llm_service import outbound_llm_service
+from app.services.outbound.llm_models import model_for_settings
 from app.services.ai.outbound.prompt_builder import outbound_prompt_builder
 from app.services.ai.outbound.agent_state import extract_state
 from app.services.ai.outbound.enterprise_engine import ai_guardrails
@@ -230,6 +231,7 @@ class OutboundSalesAgent:
                 tools=tool_specs if tool_specs else None,
                 temperature=REPLY_TEMPERATURE,
                 max_tokens=REPLY_MAX_TOKENS,
+                model_id=model_for_settings(session.agent_settings),
             )
 
             # Aggregate real Bedrock usage (input/output/cache tokens) and cost

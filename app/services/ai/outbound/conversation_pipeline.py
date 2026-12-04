@@ -462,6 +462,7 @@ class CaptureLeadDetailsStep(PipelineStep):
         import json as _json
         from app.services.ai.outbound_llm_service import outbound_llm_service
         from app.services.ai.outbound.agent_state import normalize_state
+        from app.services.outbound.llm_models import model_for_settings
 
         last_question = next(
             (m.content for m in reversed(session.history[:-1]) if m.role == "assistant" and m.content), ""
@@ -479,6 +480,7 @@ class CaptureLeadDetailsStep(PipelineStep):
                 messages=[{"role": "user", "content": [{"text": prompt}]}],
                 temperature=0.0,
                 max_tokens=150,
+                model_id=model_for_settings(session.agent_settings),
             )
             session.add_llm_usage(usage, cost)
             raw = "".join(p.get("text", "") for p in output.get("content", []) if "text" in p).strip()
@@ -514,6 +516,7 @@ class MemoryUpdateStep(PipelineStep):
 
         try:
             from app.services.ai.outbound_llm_service import outbound_llm_service
+            from app.services.outbound.llm_models import model_for_settings
 
             text_turns = [m for m in session.history if m.role in ("user", "assistant") and (m.content or "").strip()]
             history_text = "\n".join(f"{m.role}: {m.content[:400]}" for m in text_turns[-24:])
@@ -528,6 +531,7 @@ class MemoryUpdateStep(PipelineStep):
                 messages=[{"role": "user", "content": [{"text": summary_prompt}]}],
                 temperature=0.0,
                 max_tokens=220,
+                model_id=model_for_settings(session.agent_settings),
             )
             session.add_llm_usage(usage, cost)
 
